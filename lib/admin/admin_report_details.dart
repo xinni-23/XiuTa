@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import 'package:mad_assignment_xiuta/app_colors.dart';
+import 'package:mad_assignment_xiuta/report_feedback.dart';
+import 'package:mad_assignment_xiuta/report_progress.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_model.dart';
 import 'package:mad_assignment_xiuta/admin/admin_report_service.dart';
 import 'package:mad_assignment_xiuta/admin/admin_update_status.dart';
@@ -17,6 +19,7 @@ class AdminReportDetailsPage extends StatefulWidget {
 
 class _AdminReportDetailsPageState extends State<AdminReportDetailsPage> {
   int _section = 0;
+  int _feedbackRevision = 0;
 
   Future<void> _openUpdate(AdminReportProvider provider) async {
     await Navigator.push(
@@ -71,7 +74,10 @@ class _AdminReportDetailsPageState extends State<AdminReportDetailsPage> {
               provider.allowedStatuses(report.status).isNotEmpty;
 
           return RefreshIndicator(
-            onRefresh: provider.loadReports,
+            onRefresh: () async {
+              await provider.loadReports();
+              if (mounted) setState(() => _feedbackRevision++);
+            },
             child: ListView(
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(18, 8, 18, 24),
@@ -111,6 +117,15 @@ class _AdminReportDetailsPageState extends State<AdminReportDetailsPage> {
                     );
                   },
                 ),
+                if (report.status == 'completed') ...[
+                  const SizedBox(height: 16),
+                  ReportFeedback(
+                    key: ValueKey((report.id, _feedbackRevision)),
+                    client: provider.repository.supabase,
+                    reportId: report.id,
+                    readOnly: true,
+                  ),
+                ],
                 const SizedBox(height: 20),
                 if (provider.allowedStatuses(report.status).isNotEmpty)
                   FilledButton.icon(
@@ -346,22 +361,22 @@ class _ProgressSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final updates = reportProgressUpdates(history, (entry) => entry.newStatus);
     return _Panel(children: [
       const _Heading('Report timeline'),
       _TimelineEntry(status: 'pending', date: report.createdAt,
-          description: 'Report submitted', last: history.isEmpty),
-      for (int i = 0; i < history.length; i++)
-        _TimelineEntry(status: history[i].newStatus, date: history[i].createdAt,
-            description: history[i].remark?.trim().isNotEmpty == true
-                ? history[i].remark!.trim()
-                : 'Status changed from ${_statusText(history[i].oldStatus)}',
-            last: i == history.length - 1),
+          description: 'Report submitted', last: updates.isEmpty),
+      for (int i = 0; i < updates.length; i++)
+        _TimelineEntry(status: updates[i].newStatus, date: updates[i].createdAt,
+            description: updates[i].remark?.trim().isNotEmpty == true
+                ? updates[i].remark!.trim()
+                : 'Status changed from ${_statusText(updates[i].oldStatus)}',
+            last: i == updates.length - 1),
       const Divider(),
       const Text('Current status'),
       const SizedBox(height: 8),
       Align(alignment: Alignment.centerLeft, child: _StatusLabel(status: report.status)),
-      if ((history.isEmpty && report.status != 'pending') ||
-          (history.isNotEmpty && history.last.newStatus != report.status))
+      if ((updates.isEmpty ? 'pending' : updates.last.newStatus) != report.status)
         const _Notice('Some history records are unavailable.'),
     ]);
   }

@@ -7,6 +7,8 @@ import 'package:provider/provider.dart';
 import 'package:mad_assignment_xiuta/accounts/account_service.dart';
 import 'package:mad_assignment_xiuta/accounts/account_widgets.dart';
 import 'package:mad_assignment_xiuta/profile_page.dart';
+import 'package:mad_assignment_xiuta/report_feedback.dart';
+import 'package:mad_assignment_xiuta/report_progress.dart';
 import 'package:mad_assignment_xiuta/draft_editor.dart';
 import 'package:mad_assignment_xiuta/draft_model.dart';
 import 'package:mad_assignment_xiuta/app_colors.dart';
@@ -903,7 +905,7 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
         .select('old_status,new_status,remark,created_at')
         .eq('report_id', widget.report['id'] as String)
         .order('created_at');
-    return List<Map<String, dynamic>>.from(rows);
+    return reportProgressUpdates(rows, (row) => row['new_status'] as String?);
   }
 
 
@@ -1185,6 +1187,14 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
               ],
             ),
           ),
+          if (report['status'] == 'completed') ...[
+            const SizedBox(height: 12),
+            ReportFeedback(
+              key: ValueKey(report['id']),
+              client: widget.service.supabase,
+              reportId: report['id'] as String,
+            ),
+          ],
         ],
       ),
     );

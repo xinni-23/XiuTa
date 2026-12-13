@@ -1,17 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:mad_assignment_xiuta/app_colors.dart';
 import 'package:mad_assignment_xiuta/accounts/account_service.dart';
-import 'package:mad_assignment_xiuta/profile_page.dart';
 import 'package:mad_assignment_xiuta/accounts/account_widgets.dart';
 
 class AdminProfilePage extends StatefulWidget {
-  final AccountService service;
   final AccountProfile profile;
   final Future<void> Function() onSignOut;
 
   const AdminProfilePage({
     super.key,
-    required this.service,
     required this.profile,
     required this.onSignOut,
   });
@@ -143,27 +140,6 @@ class _AdminProfilePageState extends State<AdminProfilePage> {
                     value: profile.email,
                   ),
                 ],
-              ),
-            ),
-            const SizedBox(height: 12),
-            Card(
-              margin: EdgeInsets.zero,
-              color: Colors.white,
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: const BorderSide(color: XiuTaColors.border),
-              ),
-              child: ListTile(
-                leading: const CircleAvatar(
-                  backgroundColor: XiuTaColors.pinkPale,
-                  child: Icon(Icons.lock_outline,
-                      color: XiuTaColors.primaryStrong),
-                ),
-                title: const Text('Change password'),
-                subtitle: const Text('Update your account password'),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: _signingOut ? null : () => openChangePassword(context, widget.service),
               ),
             ),
             const SizedBox(height: 20),

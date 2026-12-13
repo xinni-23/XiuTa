@@ -91,7 +91,6 @@ class _AdminNavigationState extends State<_AdminNavigation> {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => AdminProfilePage(
-          service: widget.service,
           profile: widget.profile,
           onSignOut: widget.onSignOut,
         ),

@@ -126,19 +126,23 @@ class _AdminReportDetailsPageState extends State<AdminReportDetailsPage> {
                     readOnly: true,
                   ),
                 ],
-                const SizedBox(height: 20),
-                if (provider.allowedStatuses(report.status).isNotEmpty)
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: XiuTaColors.primary,
-                      padding: const EdgeInsets.all(16),
+                if (_section == 2) ...[
+                  const SizedBox(height: 20),
+                  if (provider.allowedStatuses(report.status).isNotEmpty)
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: XiuTaColors.primary,
+                        padding: const EdgeInsets.all(16),
+                      ),
+                      onPressed: canUpdate ? () => _openUpdate(provider) : null,
+                      icon: const Icon(Icons.edit_outlined),
+                      label: const Text('Update Status'),
+                    )
+                  else
+                    const _Notice(
+                      'This report is closed. No further status changes are allowed.',
                     ),
-                    onPressed: canUpdate ? () => _openUpdate(provider) : null,
-                    icon: const Icon(Icons.edit_outlined),
-                    label: const Text('Update Status'),
-                  )
-                else
-                  const _Notice('This report is closed. No further status changes are allowed.'),
+                ],
               ],
             ),
           );

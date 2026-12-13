@@ -281,7 +281,7 @@ List<String> allowedReportStatuses(String currentStatus) {
     case 'pending':
       return ['in_progress', 'rejected'];
     case 'in_progress':
-      return ['completed', 'rejected'];
+      return ['completed'];
     default:
       return [];
   }

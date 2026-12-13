@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -24,6 +26,7 @@ class SignInPage extends StatefulWidget {
 
 class _SignInPageState extends State<SignInPage> {
   final _form = GlobalKey<FormState>();
+  final _emailField = GlobalKey<FormFieldState<String>>();
   final _email = TextEditingController();
   final _password = TextEditingController();
   final _confirm = TextEditingController();
@@ -34,6 +37,7 @@ class _SignInPageState extends State<SignInPage> {
   late bool _codeRequested;
   late bool _verified;
   String? _feedback;
+  Timer? _feedbackTimer;
 
   @override
   void initState() {
@@ -48,6 +52,7 @@ class _SignInPageState extends State<SignInPage> {
 
   @override
   void dispose() {
+    _feedbackTimer?.cancel();
     _email.dispose();
     _password.dispose();
     _confirm.dispose();
@@ -56,6 +61,7 @@ class _SignInPageState extends State<SignInPage> {
   }
 
   void _switch(_SignInMode mode) {
+    _feedbackTimer?.cancel();
     _form.currentState?.reset();
 
     setState(() {
@@ -71,10 +77,90 @@ class _SignInPageState extends State<SignInPage> {
     });
   }
 
+  void _showTemporaryFeedback(String message) {
+    _feedbackTimer?.cancel();
+    setState(() => _feedback = message);
+    _feedbackTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _feedback = null);
+    });
+  }
+
+  Future<void> _resendActivationCode() async {
+    if (_busy || _mode != _SignInMode.invite || _verified) return;
+    if (_emailField.currentState?.validate() != true) return;
+
+    _feedbackTimer?.cancel();
+    setState(() {
+      _busy = true;
+      _feedback = null;
+    });
+    final email = _email.text;
+
+    try {
+      await widget.service.resendActivationCode(email);
+      if (!mounted) return;
+      _code.clear();
+      _showTemporaryFeedback(
+        'If this account is awaiting activation, a new verification code '
+        'has been sent.',
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _feedback = accountError(
+            error,
+            'Could not resend the verification code. Try again.',
+          );
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _codeField({required bool activating}) => TextFormField(
+    controller: _code,
+    enabled: !_busy,
+    keyboardType: TextInputType.number,
+    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+    maxLength: 6,
+    autofillHints: const [AutofillHints.oneTimeCode],
+    textAlign: TextAlign.center,
+    style: TextStyle(
+      fontSize: activating ? 20 : 24,
+      letterSpacing: activating ? 5 : 8,
+      fontWeight: FontWeight.bold,
+    ),
+    decoration: InputDecoration(
+      labelText: activating ? 'Activation Code' : 'Verification Code',
+      counterText: '',
+      suffixIcon: activating
+          ? Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: TextButton(
+                onPressed: _busy ? null : _resendActivationCode,
+                style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFFA82462),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  textStyle: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                child: const Text('Resend Code'),
+              ),
+            )
+          : null,
+    ),
+    validator: (value) =>
+        value?.length == 6 ? null : 'Enter the six-digit code.',
+  );
+
   Future<void> _submit() async {
     if (_busy) return;
     if (!_form.currentState!.validate()) return;
 
+    _feedbackTimer?.cancel();
     setState(() {
       _busy = true;
       _feedback = null;
@@ -100,12 +186,11 @@ class _SignInPageState extends State<SignInPage> {
         } catch (_) {}
 
         if (mounted) {
-          setState(() {
-            _codeRequested = true;
-            _feedback =
+          setState(() => _codeRequested = true);
+          _showTemporaryFeedback(
             'If an account exists, a verification code '
-                'will be sent to your email.';
-          });
+            'will be sent to your email.',
+          );
         }
       } else if (!_verified) {
         await widget.service.verifyCode(
@@ -130,12 +215,12 @@ class _SignInPageState extends State<SignInPage> {
 
         _switch(_SignInMode.login);
 
-        setState(() {
-          _feedback = activating
+        _showTemporaryFeedback(
+          activating
               ? 'Account activated successfully. '
-              'Please log in using your User ID.'
-              : 'Password reset successfully. Please log in.';
-        });
+                'Please log in using your User ID and Password.'
+              : 'Password reset successfully. Please log in.',
+        );
       }
     } catch (error) {
       if (mounted) {
@@ -154,6 +239,7 @@ class _SignInPageState extends State<SignInPage> {
   }
 
   Future<void> _cancelSetup() async {
+    _feedbackTimer?.cancel();
     setState(() => _busy = true);
     try {
       await widget.service.signOut();
@@ -238,6 +324,7 @@ class _SignInPageState extends State<SignInPage> {
             children: [
               if (!_verified)
                 TextFormField(
+                  key: _emailField,
                   controller: _email,
                   enabled: !_busy,
                   keyboardType: TextInputType.emailAddress,
@@ -249,34 +336,7 @@ class _SignInPageState extends State<SignInPage> {
                   validator: universityEmail,
                 ),
               if (!recoveryStart && !_verified)
-                TextFormField(
-                  controller: _code,
-                  enabled: !_busy,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [
-                    FilteringTextInputFormatter.digitsOnly,
-                  ],
-                  maxLength: 6,
-                  autofillHints: const [
-                    AutofillHints.oneTimeCode,
-                  ],
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 24,
-                    letterSpacing: 8,
-                    fontWeight: FontWeight.bold,
-                  ),
-                  decoration: InputDecoration(
-                    labelText: activating
-                        ? 'Activation Code'
-                        : 'Verification Code',
-                    counterText: '',
-                  ),
-                  validator: (value) =>
-                  value?.length == 6
-                      ? null
-                      : 'Enter the six-digit code.',
-                ),
+                _codeField(activating: activating),
               if (_verified) ...[
                 PasswordField(
                   controller: _password,
@@ -368,7 +428,42 @@ class _SignInPageState extends State<SignInPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const SizedBox(height: 50),
+                    SizedBox(
+                      height: 50,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          if (_feedbackTimer?.isActive == true &&
+                              _feedback != null)
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              child: Semantics(
+                                liveRegion: true,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 8,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFFFE8F2),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Text(
+                                    _feedback!,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Color(0xFF9C315D),
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
                     SizedBox(
                       height: 190,
                       child: Center(
@@ -462,7 +557,8 @@ class _SignInPageState extends State<SignInPage> {
                             ),
                           ),
                           const SizedBox(height: 25),
-                          if (_feedback != null) ...[
+                          if (_feedback != null &&
+                              _feedbackTimer?.isActive != true) ...[
                             Container(
                               padding: const EdgeInsets.all(12),
                               decoration: BoxDecoration(

@@ -90,6 +90,10 @@ class AccountService {
     );
   }
 
+  Future<void> resendActivationCode(String email) async {
+    await auth.resend(type: OtpType.signup, email: email.trim().toLowerCase());
+  }
+
   Future<void> verifyCode(
       String email,
       String code, {

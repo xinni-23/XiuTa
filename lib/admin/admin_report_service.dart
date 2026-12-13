@@ -164,7 +164,7 @@ class AdminReportRepository {
   // Update only the expected current status to prevent stale writes.
   // The database trigger validates the transition and creates history
   // and notification records in the same transaction.
-  Future<void> updateStatus({
+  Future<ReportModel?> updateStatus({
     required String reportId,
     required String currentStatus,
     required String nextStatus,
@@ -193,13 +193,23 @@ class AdminReportRepository {
     })
         .eq('id', reportId)
         .eq('status', currentStatus)
-        .select('id')
+        .select()
         .maybeSingle()
         .timeout(const Duration(seconds: 20));
 
-    if (updated == null) {
-      throw StateError('Report changed or update permission denied.');
-    }
+    _checkUser();
+    return updated == null ? null : ReportModel.fromJson(updated);
+  }
+
+  Future<List<ReportHistoryModel>> getReportHistory(String reportId) async {
+    _checkUser();
+    final rows = await supabase
+        .from('report_status_history')
+        .select()
+        .eq('report_id', reportId)
+        .timeout(const Duration(seconds: 20));
+    _checkUser();
+    return rows.map(ReportHistoryModel.fromJson).toList();
   }
 
   Future<String> getPhotoUrl(String path) async {
@@ -234,6 +244,29 @@ class AdminReportData {
     this.rooms = const [],
     this.categories = const [],
   });
+
+  AdminReportData withUpdatedReport(
+    ReportModel updated,
+    List<ReportHistoryModel>? updatedHistory,
+  ) {
+    return AdminReportData(
+      reports: [
+        for (final report in reports)
+          report.id == updated.id ? updated : report,
+      ],
+      history: updatedHistory == null
+          ? history
+          : [
+              ...history.where((entry) => entry.reportId != updated.id),
+              ...updatedHistory,
+            ],
+      photos: photos,
+      profiles: profiles,
+      locations: locations,
+      rooms: rooms,
+      categories: categories,
+    );
+  }
 }
 
 List<Map<String, dynamic>> decodeReporterDirectory(String value) {
@@ -431,20 +464,50 @@ class AdminReportProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      await repository.updateStatus(
-        reportId: reportId,
-        currentStatus: report!.status,
-        nextStatus: nextStatus,
-        remark: text,
-      );
-      // A successful write remains successful even if refresh fails.
-      await _refreshRemote();
+      final ReportModel? updated;
+      try {
+        updated = await repository.updateStatus(
+          reportId: reportId,
+          currentStatus: report!.status,
+          nextStatus: nextStatus,
+          remark: text,
+        );
+      } catch (e) {
+        debugPrint('Report status update error: $e');
+        await _refreshRemote();
+        errorMessage = e is PostgrestException && e.code == '42501'
+            ? 'Your account does not have permission to update this report.'
+            : 'Unable to confirm the status update. Check the latest status before retrying.';
+        return false;
+      }
+
+      if (updated == null) {
+        await _refreshRemote();
+        errorMessage = getReport(reportId)?.status != report.status && !isOffline
+            ? 'This report changed. Reopen it to see the latest status.'
+            : 'The update was blocked. Refresh the report and check your access.';
+        return false;
+      }
+
+      _data = _data.withUpdatedReport(updated, null);
+      notifyListeners();
+
+      try {
+        final history = await repository.getReportHistory(reportId);
+        _data = _data.withUpdatedReport(updated, history);
+      } catch (e) {
+        debugPrint('Updated report history could not be loaded: $e');
+        errorMessage = 'Refresh the report to see the latest status history.';
+      }
+
+      try {
+        await repository.saveLocalData(_data);
+        cacheWarning = null;
+      } catch (e) {
+        debugPrint('Updated report could not be cached: $e');
+        cacheWarning = 'The report was updated, but could not be saved locally.';
+      }
       return true;
-    } catch (e) {
-      debugPrint('Report status update error: $e');
-      await _refreshRemote();
-      errorMessage = 'Unable to confirm status update. Check the latest report.';
-      return false;
     } finally {
       isSaving = false;
       notifyListeners();

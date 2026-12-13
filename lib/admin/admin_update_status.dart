@@ -23,13 +23,6 @@ class _AdminUpdateStatusPageState extends State<AdminUpdateStatusPage> {
   bool _submitting = false;
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _initialStatus ??= context.read<AdminReportProvider>()
-        .getReport(widget.reportId)?.status;
-  }
-
-  @override
   void dispose() {
     _remarkController.dispose();
     super.dispose();
@@ -87,9 +80,7 @@ class _AdminUpdateStatusPageState extends State<AdminUpdateStatusPage> {
       if (!mounted) return;
 
       final message = success
-          ? (provider.isOffline
-          ? 'Status saved. Refresh reports to see the latest data.'
-          : 'Report status updated successfully.')
+          ? 'Report status updated successfully.'
           : (provider.errorMessage ?? 'Unable to update report. Please try again.');
 
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
@@ -127,6 +118,7 @@ class _AdminUpdateStatusPageState extends State<AdminUpdateStatusPage> {
               );
             }
 
+            _initialStatus ??= report.status;
             final allowed = provider.allowedStatuses(report.status);
             final canEdit = _canEdit(provider, report);
             final stale = report.status != _initialStatus;
@@ -140,7 +132,7 @@ class _AdminUpdateStatusPageState extends State<AdminUpdateStatusPage> {
                   children: [
                     _ReportSummary(report: report, category: provider.getCategoryName(report.categoryId)),
                     const SizedBox(height: 20),
-                    if (stale || provider.isOffline || allowed.isEmpty) ...[
+                    if (!_submitting && (stale || provider.isOffline || allowed.isEmpty)) ...[
                       _Notice(message: stale
                           ? 'The report status has changed. Return to Report Details and reopen this page.'
                           : provider.isOffline

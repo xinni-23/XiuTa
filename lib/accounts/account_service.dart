@@ -288,8 +288,52 @@ class AccountService {
     });
   }
 
-  Future<void> invite(Map<String, String> fields) async {
-    await supabase.functions.invoke('invite-account', body: fields);
+  Future<List<Map<String, dynamic>>> getFaculties() async {
+    final rows = await supabase
+        .from('faculties')
+        .select('id, name')
+        .eq('is_active', true)
+        .order('name');
+
+    print('Faculty records: $rows');
+
+    return List<Map<String, dynamic>>.from(rows);
+  }
+
+  Future<List<Map<String, dynamic>>> getProgrammes(
+      String facultyId,
+      ) async {
+    final rows = await supabase
+        .from('programmes')
+        .select('id, faculty_id, name')
+        .eq('faculty_id', facultyId)
+        .eq('is_active', true)
+        .order('name');
+
+    return List<Map<String, dynamic>>.from(rows);
+  }
+
+  Future<String> invite(Map<String, String> fields) async {
+    final response = await supabase.functions.invoke(
+      'activate-account',
+      body: fields,
+    );
+
+    final data = response.data;
+
+    if (response.status < 200 || response.status >= 300) {
+      throw StateError(
+        data is Map
+            ? data['message']?.toString() ?? 'Account creation failed.'
+            : 'Account creation failed.',
+      );
+    }
+
+    if (data is! Map || data['institutional_id'] is! String) {
+      throw StateError('Invalid account creation response.');
+    }
+
+    return data['institutional_id'] as String;
   }
 
   Future<void> updateAccount(String id, Map<String, String> fields) async {

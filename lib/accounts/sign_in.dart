@@ -57,38 +57,54 @@ class _SignInPageState extends State<SignInPage> {
 
   void _switch(_SignInMode mode) {
     _form.currentState?.reset();
+
     setState(() {
       _mode = mode;
       _codeRequested = false;
+      _verified = false;
       _feedback = null;
+      _email.clear();
       _password.clear();
       _confirm.clear();
       _code.clear();
+      _passwordHidden = true;
     });
   }
 
   Future<void> _submit() async {
+    if (_busy) return;
     if (!_form.currentState!.validate()) return;
+
     setState(() {
       _busy = true;
       _feedback = null;
     });
+
     final email = _email.text.trim();
+
     try {
       if (_mode == _SignInMode.login) {
-        await widget.service.signIn(email, _password.text);
-        if (mounted) widget.onAuthenticated();
-      } else if (_mode == _SignInMode.recovery && !_codeRequested) {
+        await widget.service.signIn(
+          email,
+          _password.text,
+        );
+
+        if (mounted) {
+          widget.onAuthenticated();
+        }
+      } else if (
+      _mode == _SignInMode.recovery && !_codeRequested
+      ) {
         try {
           await widget.service.requestRecovery(email);
-        } catch (_) {
-          // Keep the response identical for registered and unregistered addresses.
-        }
+        } catch (_) {}
+
         if (mounted) {
           setState(() {
             _codeRequested = true;
             _feedback =
-                'If an account exists, a verification code will be emailed to it.';
+            'If an account exists, a verification code '
+                'will be sent to your email.';
           });
         }
       } else if (!_verified) {
@@ -97,20 +113,43 @@ class _SignInPageState extends State<SignInPage> {
           _code.text.trim(),
           invite: _mode == _SignInMode.invite,
         );
-        if (mounted) setState(() => _verified = true);
+
+        if (mounted) {
+          setState(() {
+            _verified = true;
+            _feedback = null;
+          });
+        }
       } else {
+        final activating = _mode == _SignInMode.invite;
+
         await widget.service.setPassword(_password.text);
-        if (mounted) widget.onAuthenticated();
+        await widget.service.signOut();
+
+        if (!mounted) return;
+
+        _switch(_SignInMode.login);
+
+        setState(() {
+          _feedback = activating
+              ? 'Account activated successfully. '
+              'Please log in using your User ID.'
+              : 'Password reset successfully. Please log in.';
+        });
       }
     } catch (error) {
-      debugPrint('Login error: $error');
       if (mounted) {
         setState(() {
-          _feedback = error.toString();
+          _feedback = accountError(
+            error,
+            'Could not complete this step. Please try again.',
+          );
         });
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -131,28 +170,71 @@ class _SignInPageState extends State<SignInPage> {
     }
   }
 
+
   @override
   Widget build(BuildContext context) {
     final login = _mode == _SignInMode.login;
-    final recoveryStart = _mode == _SignInMode.recovery && !_codeRequested;
-    if (login) return _buildDesignedLogin(context);
+    final activating = _mode == _SignInMode.invite;
+    final recoveryStart =
+        _mode == _SignInMode.recovery && !_codeRequested;
 
-    final title = switch (_mode) {
-      _SignInMode.login => 'Sign in',
-      _SignInMode.recovery => 'Reset password',
-      _SignInMode.invite => 'Accept invitation',
-    };
+    if (login) {
+      return _buildDesignedLogin(context);
+    }
+
     return AccountPage(
       title: '',
       children: [
         const XiuTaLogo(),
-        Text(title, style: Theme.of(context).textTheme.headlineMedium),
-        if (login) const Text('Sign in with your university email.'),
+        const SizedBox(height: 12),
+        CircleAvatar(
+          radius: 34,
+          backgroundColor: const Color(0xFFFFE8F2),
+          child: Icon(
+            _verified
+                ? Icons.lock_reset
+                : Icons.mark_email_read_outlined,
+            size: 34,
+            color: const Color(0xFFA82462),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Text(
+          _verified
+              ? 'Create Password'
+              : activating
+              ? 'Activate Account'
+              : 'Reset Password',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 24,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF25212A),
+          ),
+        ),
+        Text(
+          _verified
+              ? 'Create a secure password for your account.'
+              : activating
+              ? 'Enter your registered email and the '
+              '6-digit activation code sent to you.'
+              : recoveryStart
+              ? 'Enter your registered email to reset '
+              'your password.'
+              : 'Enter the verification code sent '
+              'to your email.',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 13,
+            color: Color(0xFF777078),
+          ),
+        ),
+        const SizedBox(height: 16),
         Form(
           key: _form,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 12,
+            spacing: 16,
             children: [
               if (!_verified)
                 TextFormField(
@@ -161,77 +243,106 @@ class _SignInPageState extends State<SignInPage> {
                   keyboardType: TextInputType.emailAddress,
                   autofillHints: const [AutofillHints.email],
                   decoration: const InputDecoration(
-                    labelText: 'University email',
+                    labelText: 'Registered Email',
+                    prefixIcon: Icon(Icons.email_outlined),
                   ),
                   validator: universityEmail,
                 ),
-              if (!login && !recoveryStart && !_verified)
+              if (!recoveryStart && !_verified)
                 TextFormField(
                   controller: _code,
                   enabled: !_busy,
                   keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  inputFormatters: [
+                    FilteringTextInputFormatter.digitsOnly,
+                  ],
                   maxLength: 6,
-                  autofillHints: const [AutofillHints.oneTimeCode],
-                  decoration: const InputDecoration(
-                    labelText: 'Email verification code',
+                  autofillHints: const [
+                    AutofillHints.oneTimeCode,
+                  ],
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 24,
+                    letterSpacing: 8,
+                    fontWeight: FontWeight.bold,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: activating
+                        ? 'Activation Code'
+                        : 'Verification Code',
+                    counterText: '',
                   ),
                   validator: (value) =>
-                      value?.length == 6 ? null : 'Enter the six-digit code.',
+                  value?.length == 6
+                      ? null
+                      : 'Enter the six-digit code.',
                 ),
-              if (login || _verified)
+              if (_verified) ...[
                 PasswordField(
                   controller: _password,
-                  label: login ? 'Password' : 'New password',
-                  validator: login ? requiredText : newPassword,
+                  label: 'New Password',
+                  validator: newPassword,
                 ),
-              if (_verified)
                 PasswordField(
                   controller: _confirm,
-                  label: 'Confirm new password',
-                  validator: (value) => value == _password.text
+                  label: 'Confirm Password',
+                  validator: (value) =>
+                  value == _password.text
                       ? null
                       : 'Passwords do not match.',
                 ),
-              if (_feedback != null) Text(_feedback!),
-              FilledButton(
-                onPressed: _busy ? null : _submit,
-                child: Text(
-                  _busy
-                      ? 'Please wait…'
-                      : login
-                      ? 'Sign in'
-                      : _verified
-                      ? 'Set password'
-                      : recoveryStart
-                      ? 'Send verification code'
-                      : 'Verify code',
+                const Text(
+                  'Password must contain at least 8 characters.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Color(0xFF777078),
+                  ),
+                ),
+              ],
+              if (_feedback != null)
+                Text(
+                  _feedback!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Color(0xFFA82462),
+                    fontSize: 13,
+                  ),
+                ),
+              SizedBox(
+                height: 54,
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFEA5D9A),
+                    shape: const StadiumBorder(),
+                  ),
+                  onPressed: _busy ? null : _submit,
+                  child: _busy
+                      ? const SizedBox.square(
+                    dimension: 22,
+                    child: CircularProgressIndicator(
+                      color: Colors.white,
+                      strokeWidth: 2,
+                    ),
+                  )
+                      : Text(
+                    _verified
+                        ? activating
+                        ? 'Activate Account'
+                        : 'Reset Password'
+                        : recoveryStart
+                        ? 'Send Verification Code'
+                        : 'Verify Code',
+                  ),
                 ),
               ),
-              if (login) ...[
-                TextButton(
-                  onPressed: _busy ? null : () => _switch(_SignInMode.recovery),
-                  child: const Text('Forgot password?'),
-                ),
-                TextButton(
-                  onPressed: _busy ? null : () => _switch(_SignInMode.invite),
-                  child: const Text('I have an invitation code'),
-                ),
-              ] else ...[
-                TextButton(
-                  onPressed: _busy
-                      ? null
-                      : _verified
-                      ? _cancelSetup
-                      : () => _switch(_SignInMode.login),
-                  child: const Text('Back to sign in'),
-                ),
-                if (_mode == _SignInMode.recovery && !_verified)
-                  TextButton(
-                    onPressed: _busy ? null : () => _switch(_SignInMode.invite),
-                    child: const Text('I have an invitation code'),
-                  ),
-              ],
+              TextButton(
+                onPressed: _busy
+                    ? null
+                    : _verified
+                    ? _cancelSetup
+                    : () => _switch(_SignInMode.login),
+                child: const Text('Back to Login'),
+              ),
             ],
           ),
         ),
@@ -250,12 +361,14 @@ class _SignInPageState extends State<SignInPage> {
               padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
               child: ConstrainedBox(
                 constraints: BoxConstraints(
-                  minHeight: constraints.maxHeight - 40,
+                  minHeight: constraints.maxHeight > 40
+                      ? constraints.maxHeight - 40
+                      : 0,
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const SizedBox(height: 80),
+                    const SizedBox(height: 50),
                     SizedBox(
                       height: 190,
                       child: Center(
@@ -268,7 +381,7 @@ class _SignInPageState extends State<SignInPage> {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 50),
+                    const SizedBox(height: 30),
                     Form(
                       key: _form,
                       child: Column(
@@ -278,7 +391,9 @@ class _SignInPageState extends State<SignInPage> {
                             controller: _email,
                             enabled: !_busy,
                             keyboardType: TextInputType.text,
-                            autofillHints: const [AutofillHints.username],
+                            autofillHints: const [
+                              AutofillHints.username,
+                            ],
                             validator: loginIdentifier,
                             decoration: _loginInputDecoration(
                               hint: 'Login ID',
@@ -292,102 +407,195 @@ class _SignInPageState extends State<SignInPage> {
                             obscureText: _passwordHidden,
                             autocorrect: false,
                             enableSuggestions: false,
-                            autofillHints: const [AutofillHints.password],
+                            autofillHints: const [
+                              AutofillHints.password,
+                            ],
                             validator: requiredText,
                             onFieldSubmitted: (_) => _submit(),
-                            decoration:
-                                _loginInputDecoration(
-                                  hint: 'Password',
-                                  icon: Icons.lock_outline,
-                                ).copyWith(
-                                  suffixIcon: IconButton(
-                                    tooltip: _passwordHidden
-                                        ? 'Show password'
-                                        : 'Hide password',
-                                    onPressed: () => setState(
-                                      () => _passwordHidden = !_passwordHidden,
-                                    ),
-                                    icon: Icon(
-                                      _passwordHidden
-                                          ? Icons.visibility_off_outlined
-                                          : Icons.visibility_outlined,
-                                      size: 20,
-                                      color: const Color(0xFF9E929A),
-                                    ),
-                                  ),
+                            decoration: _loginInputDecoration(
+                              hint: 'Password',
+                              icon: Icons.lock_outline,
+                            ).copyWith(
+                              suffixIcon: IconButton(
+                                tooltip: _passwordHidden
+                                    ? 'Show password'
+                                    : 'Hide password',
+                                onPressed: _busy
+                                    ? null
+                                    : () => setState(
+                                      () => _passwordHidden =
+                                  !_passwordHidden,
                                 ),
+                                icon: Icon(
+                                  _passwordHidden
+                                      ? Icons.visibility_off_outlined
+                                      : Icons.visibility_outlined,
+                                  size: 20,
+                                  color: const Color(0xFF9E929A),
+                                ),
+                              ),
+                            ),
                           ),
                           Align(
                             alignment: Alignment.centerRight,
                             child: TextButton(
                               onPressed: _busy
                                   ? null
-                                  : () => _switch(_SignInMode.recovery),
+                                  : () => _switch(
+                                _SignInMode.recovery,
+                              ),
                               style: TextButton.styleFrom(
-                                foregroundColor: const Color(0xFFD46F9D),
+                                foregroundColor:
+                                const Color(0xFFD46F9D),
                                 padding: const EdgeInsets.only(
                                   top: 5,
                                   bottom: 12,
                                 ),
                                 minimumSize: Size.zero,
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                tapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
                               ),
                               child: const Text(
-                                'Forget Password?',
+                                'Forgot Password?',
                                 style: TextStyle(fontSize: 12),
                               ),
                             ),
                           ),
-                          const SizedBox(height: 40),
+                          const SizedBox(height: 25),
                           if (_feedback != null) ...[
-                            const SizedBox(height: 4),
-                            Text(
-                              _feedback!,
-                              style: const TextStyle(color: Color(0xFF9C315D)),
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFFE8F2),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Text(
+                                _feedback!,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: Color(0xFF9C315D),
+                                  fontSize: 13,
+                                ),
+                              ),
                             ),
-                            const SizedBox(height: 8),
+                            const SizedBox(height: 16),
                           ],
                           SizedBox(
                             height: 54,
                             child: FilledButton(
                               onPressed: _busy ? null : _submit,
                               style: FilledButton.styleFrom(
-                                backgroundColor: const Color(0xFFE583B1),
+                                backgroundColor:
+                                const Color(0xFFE583B1),
                                 foregroundColor: Colors.white,
-                                disabledBackgroundColor: const Color(
-                                  0xFFE8A6C3,
-                                ),
+                                disabledBackgroundColor:
+                                const Color(0xFFE8A6C3),
                                 shape: const StadiumBorder(),
                                 elevation: 0,
                               ),
                               child: _busy
                                   ? const SizedBox.square(
-                                      dimension: 22,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2.5,
-                                        color: Colors.white,
-                                      ),
-                                    )
+                                dimension: 22,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2.5,
+                                  color: Colors.white,
+                                ),
+                              )
                                   : const Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          'Login',
-                                          style: TextStyle(
-                                            fontSize: 16,
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                        ),
-                                        SizedBox(width: 10),
-                                        Icon(Icons.arrow_forward, size: 20),
-                                      ],
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    'Login',
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
                                     ),
+                                  ),
+                                  SizedBox(width: 10),
+                                  Icon(
+                                    Icons.arrow_forward,
+                                    size: 20,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 24),
+                          const Row(
+                            children: [
+                              Expanded(
+                                child: Divider(
+                                  color: Color(0xFFF0D8E3),
+                                ),
+                              ),
+                              Padding(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: Text(
+                                  'New User?',
+                                  style: TextStyle(
+                                    color: Color(0xFF9E929A),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                              Expanded(
+                                child: Divider(
+                                  color: Color(0xFFF0D8E3),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 16),
+                          SizedBox(
+                            height: 52,
+                            child: OutlinedButton.icon(
+                              onPressed: _busy
+                                  ? null
+                                  : () => _switch(
+                                _SignInMode.invite,
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor:
+                                const Color(0xFFA82462),
+                                backgroundColor:
+                                const Color(0xFFFFF3F8),
+                                side: const BorderSide(
+                                  color: Color(0xFFE583B1),
+                                  width: 1.2,
+                                ),
+                                shape: const StadiumBorder(),
+                              ),
+                              icon: const Icon(
+                                Icons.person_add_alt,
+                                size: 20,
+                              ),
+                              label: const Text(
+                                'Activate Account',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          const Text(
+                            'First time using XiuTa?\n'
+                                'Activate your account using the code '
+                                'sent to your registered email.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 11,
+                              height: 1.5,
+                              color: Color(0xFF9E929A),
                             ),
                           ),
                         ],
                       ),
                     ),
-                    const SizedBox(height: 88),
+                    const SizedBox(height: 40),
                   ],
                 ),
               ),

@@ -79,23 +79,37 @@ class _AccountGateState extends State<_AccountGate>
     if (widget.service.auth.currentSession != null) {
       _profile = widget.service.currentProfile();
     }
-    _authEvents = widget.service.auth.onAuthStateChange.listen((state) {
-      if (state.event == AuthChangeEvent.passwordRecovery && mounted) {
-        final email = state.session?.user.email;
-        if (email != null) {
+
+    _authEvents = widget.service.auth.onAuthStateChange.listen(
+          (state) {
+        if (!mounted) return;
+
+        if (state.event == AuthChangeEvent.passwordRecovery) {
+          final email = state.session?.user.email;
+
+          if (email != null) {
+            setState(() {
+              _recoveryEmail = email;
+              _profile = null;
+            });
+          }
+        } else if (state.event == AuthChangeEvent.signedOut) {
+          Navigator.of(context).popUntil(
+                (route) => route.isFirst,
+          );
+
           setState(() {
-            _recoveryEmail = email;
             _profile = null;
+            _recoveryEmail = null;
           });
+        } else if (state.event == AuthChangeEvent.signedIn) {
+          if (_profile != null) {
+            _refresh();
+          }
         }
-      } else if (state.event == AuthChangeEvent.signedOut && mounted) {
-        Navigator.of(context).popUntil((route) => route.isFirst);
-        setState(() => _profile = null);
-      } else if (state.event == AuthChangeEvent.signedIn && mounted) {
-        setState(() => _recoveryEmail = null);
-        if (_profile != null) _refresh();
-      }
-    }, onError: (Object _) {});
+      },
+      onError: (Object _) {},
+    );
   }
 
   @override

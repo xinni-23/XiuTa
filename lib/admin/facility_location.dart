@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:mad_assignment_xiuta/app_colors.dart';
+import 'package:mad_assignment_xiuta/admin/facility_alert.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_model.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_service.dart';
 import 'package:mad_assignment_xiuta/admin/facility_details.dart';
@@ -170,7 +171,7 @@ class FacilityLocationPage extends StatelessWidget {
                                   ),
                                   onPressed: canWrite ? () => _openForm(context) : null,
                                   icon: const Icon(Icons.add),
-                                  label: const Text('Add Block'),
+                                  label: const Text('Add Location'),
                                 )
                             ),
                           ]
@@ -334,7 +335,18 @@ class _FacilityLocationFormState extends State<FacilityLocationForm> {
       if (saved) {
         Navigator.pop(context, true);
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(provider.errorMessage ?? 'Unable to save location.')));
+        final message = provider.errorMessage ?? 'Unable to save location.';
+        if (message == duplicateFacilityLocationMessage) {
+          await showDuplicateFacilityAlert(
+            context,
+            title: 'Duplicate location',
+            message: message,
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(message)),
+          );
+        }
       }
     } finally {
       if (mounted) setState(() => _submitting = false);

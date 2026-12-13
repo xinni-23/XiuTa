@@ -4,6 +4,9 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:mad_assignment_xiuta/database_service.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_model.dart';
 
+const duplicateFacilityLocationMessage = 'This facility location already exists.';
+const duplicateFacilityAreaMessage = 'This area already exists in this location.';
+const duplicateFacilityCategoryMessage = 'This facility category already exists.';
 
 // ==========================================
 // MAINTENANCE REPOSITORY
@@ -180,15 +183,31 @@ class MaintenanceRepository {
       String? description,
       ) async {
     _validateRequired([name, code]);
-    await _insertRemote(
-      'facility_locations',
-      {
-        'name': name.trim(),
-        'code': code.trim(),
+    _checkUser();
+    final locationName = name.trim();
+    final locationCode = code.trim();
+    const table = 'facility_locations';
+    final locations = supabase.from(table);
+
+    final matches = await Future.wait([
+      locations.select('id').eq('name', locationName).limit(1),
+      locations.select('id').eq('code', locationCode).limit(1),
+    ]).timeout(const Duration(seconds: 10));
+    if (matches.any((rows) => rows.isNotEmpty)) {
+      throw ArgumentError(duplicateFacilityLocationMessage);
+    }
+
+    try {
+      await _insertRemote(table, {
+        'name': locationName,
+        'code': locationCode,
         'description': _optionalText(description),
         'is_active': true,
-      },
-    );
+      });
+    } on PostgrestException catch (error) {
+      if (error.code != '23505') rethrow;
+      throw ArgumentError(duplicateFacilityLocationMessage);
+    }
   }
 
   // Update location
@@ -271,15 +290,14 @@ class MaintenanceRepository {
       String code,
       ) async {
     _validateRequired([locationId, name, code]);
-    await _insertRemote(
-      'facility_rooms',
-      {
+    await _saveRoom(locationId, name, code, () {
+      return _insertRemote('facility_rooms', {
         'location_id': locationId,
         'name': name.trim(),
         'code': code.trim(),
         'is_active': true,
-      },
-    );
+      });
+    });
   }
 
   // Update room
@@ -292,16 +310,50 @@ class MaintenanceRepository {
       }
       ) async {
     _validateRequired([locationId, name, code]);
-    await _updateRemote(
-      'facility_rooms',
-      id,
-      {
+    await _saveRoom(locationId, name, code, () {
+      return _updateRemote('facility_rooms', id, {
         'location_id': locationId,
         'name': name.trim(),
         if (isActive != null) 'is_active': isActive,
         'code': code.trim(),
-      },
-    );
+      });
+    }, excludingId: id);
+  }
+
+  Future<void> _saveRoom(
+    String locationId,
+    String name,
+    String code,
+    Future<void> Function() save, {
+    String? excludingId,
+  }) async {
+    _checkUser();
+    final rooms = supabase.from('facility_rooms');
+
+    Future<bool> exists(String column, String value) async {
+      var query = rooms
+          .select('id')
+          .eq('location_id', locationId)
+          .eq(column, value.trim());
+      if (excludingId != null) query = query.neq('id', excludingId);
+      final matches = await query.limit(1);
+      return matches.isNotEmpty;
+    }
+
+    final matches = await Future.wait([
+      exists('name', name),
+      exists('code', code),
+    ]).timeout(const Duration(seconds: 10));
+    if (matches.any((match) => match)) {
+      throw ArgumentError(duplicateFacilityAreaMessage);
+    }
+
+    try {
+      await save();
+    } on PostgrestException catch (error) {
+      if (error.code != '23505') rethrow;
+      throw ArgumentError(duplicateFacilityAreaMessage);
+    }
   }
 
   // Deactivate or reactivate room
@@ -361,13 +413,13 @@ class MaintenanceRepository {
       String? description,
       ) async {
     _validateRequired([name]);
-    await _insertRemote(
-      'facility_categories',
-      {
+    await _saveCategory(
+      name,
+      () => _insertRemote('facility_categories', {
         'name': name.trim(),
         'description': _optionalText(description),
         'is_active': true,
-      },
+      }),
     );
   }
 
@@ -380,15 +432,37 @@ class MaintenanceRepository {
       }
       ) async {
     _validateRequired([name]);
-    await _updateRemote(
-      'facility_categories',
-      id,
-      {
+    await _saveCategory(
+      name,
+      () => _updateRemote('facility_categories', id, {
         'name': name.trim(),
         if (isActive != null) 'is_active': isActive,
         'description': _optionalText(description),
-      },
+      }),
+      excludingId: id,
     );
+  }
+
+  Future<void> _saveCategory(
+    String name,
+    Future<void> Function() save, {
+    String? excludingId,
+  }) async {
+    _checkUser();
+    var query = supabase.from('facility_categories').select('id')
+        .eq('name', name.trim());
+    if (excludingId != null) query = query.neq('id', excludingId);
+    final matches = await query.limit(1).timeout(const Duration(seconds: 10));
+    if (matches.isNotEmpty) {
+      throw ArgumentError(duplicateFacilityCategoryMessage);
+    }
+
+    try {
+      await save();
+    } on PostgrestException catch (error) {
+      if (error.code != '23505') rethrow;
+      throw ArgumentError(duplicateFacilityCategoryMessage);
+    }
   }
 
   // Deactivate or reactivate category

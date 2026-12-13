@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:mad_assignment_xiuta/app_colors.dart';
-import 'package:mad_assignment_xiuta/accounts/account_widgets.dart';
+import 'package:mad_assignment_xiuta/admin/facility_alert.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_model.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_service.dart';
 
@@ -321,9 +321,17 @@ class _FacilityRoomFormState extends State<FacilityRoomForm> {
       if (!mounted) return;
       if (saved) {
         Navigator.pop(context, true);
-      }
-      else {
-        _message(context, provider.errorMessage ?? 'Unable to save room.');
+      } else {
+        final message = provider.errorMessage ?? 'Unable to save room.';
+        if (message == duplicateFacilityAreaMessage) {
+          await showDuplicateFacilityAlert(
+            context,
+            title: 'Duplicate area',
+            message: message,
+          );
+        } else {
+          _message(context, message);
+        }
       }
     } finally {
       if (mounted) setState(() => _submitting = false);

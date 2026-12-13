@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:mad_assignment_xiuta/app_colors.dart';
+import 'package:mad_assignment_xiuta/admin/facility_alert.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_model.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_service.dart';
 
@@ -302,7 +303,18 @@ class _FacilityCategoryFormState extends State<FacilityCategoryForm> {
       if (saved) {
         Navigator.pop(context, true);
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(provider.errorMessage ?? 'Unable to save category.')));
+        final message = provider.errorMessage ?? 'Unable to save category.';
+        if (message == duplicateFacilityCategoryMessage) {
+          await showDuplicateFacilityAlert(
+            context,
+            title: 'Duplicate category',
+            message: message,
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(message)),
+          );
+        }
       }
     } finally {
       if (mounted) setState(() => _submitting = false);

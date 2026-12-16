@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:image_picker/image_picker.dart';
 import 'dart:math';
@@ -13,19 +14,25 @@ import 'package:mad_assignment_xiuta/admin/maintenance_service.dart';
 
 enum DraftEditorResult { saved, submitted, submittedOffline }
 
+// The optional destination tells StudentShell which tab the user tapped.
+typedef DraftEditorExit = ({
+DraftEditorResult? result,
+int? destination,
+});
+
 class DraftEditor extends StatefulWidget {
   const DraftEditor({
     super.key,
     required this.store,
     this.service,
     this.draft,
-    this.bottomNavigationBar,
+    this.bottomNavigationBarBuilder,
   });
 
   final DatabaseService store;
   final AccountService? service;
   final Draft? draft;
-  final Widget? bottomNavigationBar;
+  final Widget Function(ValueChanged<int> onSelected)? bottomNavigationBarBuilder;
 
   @override
   State<DraftEditor> createState() => _DraftEditorState();
@@ -101,6 +108,12 @@ class _DraftEditorState extends State<DraftEditor> {
   MaintenanceRepository(widget.store.ownerId);
 
   bool _refreshingOptions = false;
+  bool _usingSavedOptions = false;
+  bool? _lastOffline;
+
+  bool get _hasOptions =>
+      _locations.isNotEmpty && _rooms.isNotEmpty &&
+          _categories.isNotEmpty && _roomCategories.isNotEmpty;
 
   @override
   void initState() {
@@ -109,52 +122,68 @@ class _DraftEditorState extends State<DraftEditor> {
     _loadDraftPhotos();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final offline = OfflineStatus.of(context);
+    final reconnected = _lastOffline == true && !offline;
+    _lastOffline = offline;
+    if (reconnected && !_saving) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_saving) unawaited(_loadOptions());
+      });
+    }
+  }
+
   Future<void> _loadOptions() async {
     if (_refreshingOptions) return;
     setState(() {
       _refreshingOptions = true;
-      _loadingOptions = true;
+      // Never hide or clear already available choices during a refresh.
+      _loadingOptions = !_hasOptions;
       _optionsError = null;
     });
-    bool hasLocalData = false;
+    bool hasLocalData = _hasOptions;
 
     try {
       // Read local SQLite data first
-      try {
-        final locations = await _repository.getLocalLocations();
-        final rooms = await _repository.getLocalRooms();
-        final categories = await _repository.getLocalCategories();
-        final assignments = await _repository.getLocalRoomCategories();
+      if (!hasLocalData) {
+        try {
+          final locations = await _repository.getLocalLocations();
+          final rooms = await _repository.getLocalRooms();
+          final categories = await _repository.getLocalCategories();
+          final assignments = await _repository.getLocalRoomCategories();
 
-        if (!mounted) return;
-        if (locations.isNotEmpty &&
-            rooms.isNotEmpty &&
-            categories.isNotEmpty &&
-            assignments.isNotEmpty) {
-          setState(() {
-            _locations = locations
-                .where((item) => item.isActive)
-                .map((item) => item.toMap())
-                .toList();
-            _rooms = rooms
-                .where((item) => item.isActive)
-                .map((item) => item.toMap())
-                .toList();
-            _categories = categories
-                .where((item) => item.isActive)
-                .map((item) => item.toMap())
-                .toList();
-            _roomCategories = assignments
-                .map((item) => item.toMap())
-                .toList();
-            _loadingOptions = false;
-          });
-          hasLocalData = true;
+          if (!mounted) return;
+          if (locations.isNotEmpty &&
+              rooms.isNotEmpty &&
+              categories.isNotEmpty &&
+              assignments.isNotEmpty) {
+            setState(() {
+              _locations = locations
+                  .where((item) => item.isActive)
+                  .map((item) => item.toMap())
+                  .toList();
+              _rooms = rooms
+                  .where((item) => item.isActive)
+                  .map((item) => item.toMap())
+                  .toList();
+              _categories = categories
+                  .where((item) => item.isActive)
+                  .map((item) => item.toMap())
+                  .toList();
+              _roomCategories = assignments
+                  .map((item) => item.toMap())
+                  .toList();
+              _loadingOptions = false;
+              _usingSavedOptions = true;
+            });
+            hasLocalData = _hasOptions;
+          }
+        } catch (e) {
+          debugPrint('Local facility error: $e');
         }
-      } catch (e) {
-        debugPrint('Local facility error: $e');
       }
-
       // Support previous JSON cache
       if (!hasLocalData && mounted) {
         hasLocalData = await _loadCachedOptions();
@@ -162,7 +191,8 @@ class _DraftEditorState extends State<DraftEditor> {
       if (!mounted) return;
 
       // Retrieve latest Supabase data
-      if (widget.service != null) {
+      if (widget.service != null &&
+          !OfflineStatus.of(context, listen: false)) {
         try {
           final locations = await _repository.getRemoteLocations();
           final rooms = await _repository.getRemoteRooms();
@@ -189,8 +219,9 @@ class _DraftEditorState extends State<DraftEditor> {
                 .toList();
             _loadingOptions = false;
             _optionsError = null;
+            _usingSavedOptions = false;
           });
-          hasLocalData = true;
+          hasLocalData = _hasOptions;
 
           // Update all four SQLite tables
           try {
@@ -205,13 +236,17 @@ class _DraftEditorState extends State<DraftEditor> {
           }
         } catch (e) {
           debugPrint('Remote facility error: $e');
+          // A failed network refresh must not discard the available choices.
+          if (mounted) setState(() => _usingSavedOptions = _hasOptions);
         }
+      } else if (mounted && _hasOptions) {
+        setState(() => _usingSavedOptions = true);
       }
       // No remote or local data available
       if (!hasLocalData && mounted) {
         setState(() {
           _optionsError =
-          'Could not load venues, classes, and categories.';
+          'No available venue, class or category data. Connect and refresh.';
         });
       }
     } finally {
@@ -254,8 +289,9 @@ class _DraftEditorState extends State<DraftEditor> {
             .toList();
         _loadingOptions = false;
         _optionsError = null;
+        _usingSavedOptions = true;
       });
-      return true;
+      return _hasOptions;
     } catch (_) {
       return false;
     }
@@ -338,7 +374,40 @@ class _DraftEditorState extends State<DraftEditor> {
     return true;
   }
 
-  Future<void> _save() async {
+  bool get _hasContent =>
+      _building.isNotEmpty ||
+          _room.isNotEmpty ||
+          _category.isNotEmpty ||
+          _description.text.trim().isNotEmpty ||
+          _photos.isNotEmpty;
+
+  Future<void> _leaveForDestination(int index) async {
+    if (_saving || _picking || _loadingPhotos) return;
+
+    // Tapping Add Report again on a new report must not reset the form.
+    if (index == 2 && widget.draft == null) return;
+
+    final needsSaving = widget.draft == null ? _hasContent : _dirty;
+    if (needsSaving) {
+      if (_photoLoadFailed) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not load saved photos. Reopen this draft before editing.')),
+        );
+        return;
+      }
+      await _save(destination: index);
+    } else {
+      // Nothing to save. Do not create an empty or duplicate draft.
+      _saving = true;
+      Navigator.pop<DraftEditorExit>(
+        context,
+        (result: null, destination: index),
+      );
+    }
+  }
+
+  Future<void> _save({int? destination}) async {
+    if (_busy) return;
     setState(() => _saving = true);
     try {
       final data = <String, Object?>{
@@ -367,7 +436,10 @@ class _DraftEditorState extends State<DraftEditor> {
       });
       if (!mounted) return;
       _saved = true;
-      Navigator.pop(context, DraftEditorResult.saved);
+      Navigator.pop<DraftEditorExit>(
+        context,
+        (result: DraftEditorResult.saved, destination: destination),
+      );
     } catch (_) {
       if (!mounted) return;
       setState(() => _saving = false);
@@ -392,7 +464,7 @@ class _DraftEditorState extends State<DraftEditor> {
   }
 
   Future<void> _submit() async {
-    if (!_validate()) return;
+    if (_busy || _loadingOptions || !_validate()) return;
     final service = widget.service;
     final locationId = _selectedLocationId;
     final roomId = _selectedRoomId;
@@ -408,7 +480,49 @@ class _DraftEditorState extends State<DraftEditor> {
       );
       return;
     }
+    if (service.auth.currentUser?.id != widget.store.ownerId ||
+        service.auth.currentSession == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please sign in again.')),
+      );
+      return;
+    }
+
     setState(() => _saving = true);
+
+    // Check all users' active reports before submitting online.
+    // If the connection is lost, the queued report will be checked on sync.
+    if (!OfflineStatus.of(context, listen: false)) {
+      try {
+        await service.checkReportDuplicate(
+          locationId: locationId,
+          roomId: roomId,
+          categoryId: categoryId,
+          allowOffline: true,
+        );
+      } on DuplicateReportException catch (error) {
+        if (!mounted) return;
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message)),
+        );
+        return;
+      } catch (_) {
+        if (!mounted) return;
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not check for duplicate reports. Please try again.')),
+        );
+        return;
+      }
+    }
+    if (!mounted) return;
+    if (service.auth.currentUser?.id != widget.store.ownerId) {
+      setState(() => _saving = false);
+      return;
+    }
+
+    // Always queue the report and photos in one SQLite transaction first.
     final report = OfflineReport(
       requestId: _newRequestId(),
       locationId: locationId,
@@ -424,6 +538,18 @@ class _DraftEditorState extends State<DraftEditor> {
       final db = await widget.store.database;
       await db.transaction((txn) async {
         final owner = widget.store.ownerId;
+        final duplicate = await txn.query(
+          'pending_reports',
+          columns: ['request_id'],
+          where: 'owner_id = ? AND location_id = ? AND room_id = ? AND category_id = ?',
+          whereArgs: [owner, locationId, roomId, categoryId],
+          limit: 1,
+        );
+        if (duplicate.isNotEmpty) {
+          throw const DuplicateReportException(
+            'You already have a report for this venue, class and category waiting to sync.',
+          );
+        }
         await txn.insert('pending_reports', {'owner_id': owner, ...report.toMap()});
         for (final bytes in _photos) {
           await txn.insert('pending_report_photos', {'owner_id': owner, ...PendingReportPhoto(id: _newRequestId(), requestId: report.requestId, photoBytes: bytes, createdAt: DateTime.now().toUtc().toIso8601String()).toMap()});
@@ -434,6 +560,13 @@ class _DraftEditorState extends State<DraftEditor> {
           await txn.delete('report_drafts', where: 'owner_id = ? AND id = ?', whereArgs: [owner, draftId]);
         }
       });
+    } on DuplicateReportException catch (error) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
+      return;
     } catch (_) {
       if (!mounted) return;
       setState(() => _saving = false);
@@ -443,7 +576,10 @@ class _DraftEditorState extends State<DraftEditor> {
     // The student shell must sync the complete queue, including photos.
     if (!mounted) return;
     _saved = true;
-    Navigator.pop(context, DraftEditorResult.submittedOffline);
+    Navigator.pop<DraftEditorExit>(
+      context,
+      (result: DraftEditorResult.submittedOffline, destination: null),
+    );
   }
 
   Future<void> _confirmDiscard() async {
@@ -513,6 +649,9 @@ class _DraftEditorState extends State<DraftEditor> {
 
   @override
   Widget build(BuildContext context) {
+    final offline = OfflineStatus.of(context);
+    final submitOffline = offline ||
+        (_usingSavedOptions && !_refreshingOptions);
     return PopScope(
       canPop: !_dirty && !_saving && !_picking && !_loadingPhotos,
       onPopInvokedWithResult: (didPop, _) {
@@ -520,7 +659,8 @@ class _DraftEditorState extends State<DraftEditor> {
       },
       child: Scaffold(
         backgroundColor: XiuTaColors.background,
-        bottomNavigationBar: widget.bottomNavigationBar,
+        bottomNavigationBar:
+        widget.bottomNavigationBarBuilder?.call(_leaveForDestination),
         body: SafeArea(
           child: ListView(
             padding: const EdgeInsets.fromLTRB(18, 8, 18, 22),
@@ -556,6 +696,15 @@ class _DraftEditorState extends State<DraftEditor> {
                 ),
               ),
               const SizedBox(height: 12),
+              if (offline || (_usingSavedOptions && !_refreshingOptions)) ...[
+                OfflineNotice(
+                  _hasOptions
+                      ? 'Use saved venue, class and category options. Your report '
+                      'will be saved on this device and synced when online.'
+                      : 'Facility options must be loaded online at least once.',
+                ),
+                const SizedBox(height: 10),
+              ],
               if (_loadingOptions)
                 const Padding(
                   padding: EdgeInsets.all(18),
@@ -645,7 +794,7 @@ class _DraftEditorState extends State<DraftEditor> {
               Wrap(spacing: 8, runSpacing: 8, children: [
                 for (int i = 0; i < _photos.length; i++)
                   SizedBox(width: 96, child: Column(children: [
-                    InkWell(onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(backgroundColor: Colors.black, appBar: AppBar(title: Text('Photo ${i + 1}')), body: Center(child: Image.memory(_photos[i], fit: BoxFit.contain))))), child: Image.memory(_photos[i], height: 80, width: 96, fit: BoxFit.cover)),
+                    InkWell(onTap: _busy ? null : () => Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(backgroundColor: Colors.black, appBar: AppBar(title: Text('Photo ${i + 1}')), body: Center(child: Image.memory(_photos[i], fit: BoxFit.contain))))), child: Image.memory(_photos[i], height: 80, width: 96, fit: BoxFit.cover)),
                     TextButton(onPressed: _busy ? null : () => setState(() { _photos.removeAt(i); _photosChanged = true; }), child: const Text('Remove')),
                   ])),
               ]),
@@ -678,7 +827,7 @@ class _DraftEditorState extends State<DraftEditor> {
                           ? null
                           : _submit,
                       icon: const Icon(Icons.send_outlined, size: 16),
-                      label: const Text('Submit Report'),
+                      label: Text(submitOffline ? 'Submit Offline' : 'Submit Report'),
                       style: FilledButton.styleFrom(
                         backgroundColor: XiuTaColors.primary,
                         disabledBackgroundColor: XiuTaColors.primary.withValues(

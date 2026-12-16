@@ -1,12 +1,18 @@
+import 'dart:async';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../app_colors.dart';
 
 String? requiredText(String? value) =>
     (value ?? '').trim().isEmpty ? 'Required' : null;
 
 String? universityEmail(String? value) =>
     RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch((value ?? '').trim())
-    ? null
-    : 'Enter a valid university email.';
+        ? null
+        : 'Enter a valid university email.';
 
 String? loginIdentifier(String? value) {
   final identifier = (value ?? '').trim();
@@ -144,4 +150,145 @@ class _PasswordFieldState extends State<PasswordField> {
       ),
     ),
   );
+}
+
+// One connection status for the whole app, including pages opened with
+// Navigator.push. Connectivity changes never recreate the Navigator.
+class OfflineStatus extends ChangeNotifier with WidgetsBindingObserver {
+  final Connectivity _connectivity = Connectivity();
+  StreamSubscription<List<ConnectivityResult>>? _subscription;
+  bool _offline = false;
+  bool _disposed = false;
+  int _checkVersion = 0;
+
+  bool get isOffline => _offline;
+
+  OfflineStatus() {
+    WidgetsBinding.instance.addObserver(this);
+    _subscription = _connectivity.onConnectivityChanged.listen((results) {
+      _checkVersion++;
+      _update(results);
+    }, onError: (Object _) {});
+    unawaited(refresh());
+  }
+
+  Future<void> refresh() async {
+    final version = ++_checkVersion;
+    try {
+      final results = await _connectivity.checkConnectivity()
+          .timeout(const Duration(seconds: 3));
+      if (!_disposed && version == _checkVersion) _update(results);
+    } catch (_) {
+      // Keep the last known connection state.
+    }
+  }
+
+  void _update(List<ConnectivityResult> results) {
+    if (_disposed) return;
+    final offline = results.every((r) => r == ConnectivityResult.none);
+    if (offline != _offline) {
+      _offline = offline;
+      notifyListeners();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(refresh());
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    WidgetsBinding.instance.removeObserver(this);
+    _subscription?.cancel();
+    super.dispose();
+  }
+
+  static bool of(BuildContext context, {bool listen = true}) =>
+      Provider.of<OfflineStatus?>(context, listen: listen)?.isOffline ?? false;
+}
+
+// Shared compact notice for pages that need an explanation of saved data.
+class OfflineNotice extends StatelessWidget {
+  const OfflineNotice(this.message, {super.key});
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: double.infinity,
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+    decoration: BoxDecoration(
+      color: XiuTaColors.pinkPale,
+      borderRadius: BorderRadius.circular(10),
+      border: Border.all(color: XiuTaColors.border),
+    ),
+    child: Row(
+      children: [
+        const Icon(Icons.cloud_off_outlined,
+            size: 18, color: XiuTaColors.primaryStrong),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(message,
+              style: const TextStyle(
+                color: XiuTaColors.secondaryInk,
+                fontSize: 12,
+              )),
+        ),
+      ],
+    ),
+  );
+}
+
+// Adds a banner above the Navigator. The same Navigator stays mounted when
+// the banner appears or disappears, so in-progress forms are preserved.
+class AppOfflineBanner extends StatelessWidget {
+  const AppOfflineBanner({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final offline = OfflineStatus.of(context);
+    return Column(
+      children: [
+        if (offline)
+          Material(
+            color: XiuTaColors.pinkCard,
+            child: SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                child: Row(
+                  children: [
+                    const Icon(Icons.cloud_off_outlined,
+                        size: 16, color: XiuTaColors.primaryStrong),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        'Offline mode: showing saved data where available.',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: XiuTaColors.primaryStrong,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          )
+        else
+          const SizedBox.shrink(),
+        Expanded(
+          key: const ValueKey('xiuta-navigator'),
+          child: MediaQuery.removePadding(
+            context: context,
+            removeTop: offline,
+            child: child,
+          ),
+        ),
+      ],
+    );
+  }
 }

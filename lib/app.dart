@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'package:mad_assignment_xiuta/accounts/account_widgets.dart';
 import 'package:mad_assignment_xiuta/accounts/sign_in.dart';
 import 'package:mad_assignment_xiuta/accounts/account_service.dart';
-import 'package:mad_assignment_xiuta/accounts/admin_accounts.dart';
 import 'package:mad_assignment_xiuta/admin/admin_home.dart';
 import 'package:mad_assignment_xiuta/app_colors.dart';
 import 'package:mad_assignment_xiuta/student_home.dart';
@@ -17,43 +17,49 @@ class XiuTaApp extends StatelessWidget {
   final String? setupError;
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: 'XiuTa',
-    debugShowCheckedModeBanner: false,
-    theme: ThemeData(
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: XiuTaColors.primary,
-        primary: XiuTaColors.primaryStrong,
-        surface: Colors.white,
-        onSurface: XiuTaColors.ink,
+  Widget build(BuildContext context) => ChangeNotifierProvider(
+    create: (_) => OfflineStatus(),
+    child: MaterialApp(
+      builder: (context, child) => AppOfflineBanner(
+        child: child ?? const SizedBox.shrink(),
       ),
-      scaffoldBackgroundColor: XiuTaColors.background,
-      navigationBarTheme: const NavigationBarThemeData(
-        backgroundColor: Colors.white,
-        indicatorColor: XiuTaColors.pinkCard,
+      title: 'XiuTa',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: XiuTaColors.primary,
+          primary: XiuTaColors.primaryStrong,
+          surface: Colors.white,
+          onSurface: XiuTaColors.ink,
+        ),
+        scaffoldBackgroundColor: XiuTaColors.background,
+        navigationBarTheme: const NavigationBarThemeData(
+          backgroundColor: Colors.white,
+          indicatorColor: XiuTaColors.pinkCard,
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: Colors.white,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
+        ),
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+        ),
       ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: Colors.white,
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
-      ),
-      filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
-      ),
+      home: accounts == null
+          ? AccountPage(
+        title: 'XiuTa',
+        children: [
+          const XiuTaLogo(),
+          const Text('Account service unavailable'),
+          Text(
+            setupError ??
+                'Set your Supabase key in main.dart before launching XiuTa.',
+          ),
+        ],
+      )
+          : _AccountGate(service: accounts!),
     ),
-    home: accounts == null
-        ? AccountPage(
-            title: 'XiuTa',
-            children: [
-              const XiuTaLogo(),
-              const Text('Account service unavailable'),
-              Text(
-                setupError ??
-                    'Set your Supabase key in main.dart before launching XiuTa.',
-              ),
-            ],
-          )
-        : _AccountGate(service: accounts!),
   );
 }
 
@@ -71,6 +77,7 @@ class _AccountGateState extends State<_AccountGate>
   Future<AccountProfile?>? _profile;
   bool _checkingOut = false;
   String? _recoveryEmail;
+  bool? _lastOffline;
 
   @override
   void initState() {
@@ -113,6 +120,19 @@ class _AccountGateState extends State<_AccountGate>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final offline = OfflineStatus.of(context);
+    final reconnected = _lastOffline == true && !offline;
+    _lastOffline = offline;
+    if (reconnected && _profile != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _profile != null) _refresh();
+      });
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && _profile != null) _refresh();
   }
@@ -122,6 +142,23 @@ class _AccountGateState extends State<_AccountGate>
     setState(() {
       _profile = result;
     });
+    unawaited(result.then<void>((profile) {
+      if (!mounted || _profile != result) return;
+      if (profile == null || !profile.active ||
+          !{'student', 'staff', 'admin'}.contains(profile.role)) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+    }, onError: (Object error, StackTrace stack) {
+      if (!mounted || _profile != result) return;
+      final accessDenied =
+          (error is AuthException && error is! AuthRetryableFetchException) ||
+              (error is PostgrestException &&
+                  {'42501', 'PGRST301', 'PGRST302', 'PGRST303'}.contains(error.code));
+      if (accessDenied) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+      // FutureBuilder displays the original error and provides Retry.
+    }));
   }
 
   Future<void> _signOut() async {
@@ -158,7 +195,8 @@ class _AccountGateState extends State<_AccountGate>
     return FutureBuilder(
       future: _profile,
       builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
+        if (snapshot.connectionState != ConnectionState.done &&
+            snapshot.data == null) {
           return const Scaffold(
             body: Center(child: CircularProgressIndicator()),
           );
@@ -192,6 +230,7 @@ class _AccountGateState extends State<_AccountGate>
             service: widget.service,
             profile: profile,
             onSignOut: _signOut,
+            onRefreshAccount: _refresh,
           );
         }
         return StudentShell(

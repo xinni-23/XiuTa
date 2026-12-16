@@ -43,7 +43,20 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
   final Connectivity _connectivity = Connectivity();
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   bool _syncingReports = false;
+  bool _syncAgain = false;
   bool _editingQueuedReport = false;
+  bool _reportRefreshFailed = false;
+  bool _hasSavedReports = false;
+
+  String? _reportCacheMessage(BuildContext context) {
+    if (!_reportRefreshFailed) return null;
+    if (!_hasSavedReports) {
+      return 'No saved submitted reports. Connect to the Internet to refresh.';
+    }
+    // The shared banner already reports offline mode.
+    if (OfflineStatus.of(context)) return null;
+    return 'Unable to refresh. Showing saved reports.';
+  }
 
   @override
   void initState() {
@@ -61,14 +74,15 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
     _drafts = _loadDrafts();
     WidgetsBinding.instance.addObserver(this);
     _connectivitySubscription = _connectivity.onConnectivityChanged.listen((results) {
-          if (results.any(
-                (result) => result != ConnectivityResult.none,
-          )) {
-            unawaited(_syncPendingReports());
-            // Refresh notifications when Internet reconnects
-            unawaited(_notificationProvider.loadNotifications());
-          }
-        });
+      if (!mounted) return;
+      if (results.any((r) => r != ConnectivityResult.none)) {
+        unawaited(_syncPendingReports());
+        // Refresh notifications when Internet reconnects.
+        unawaited(_notificationProvider.loadNotifications());
+      } else {
+        setState(() => _reportRefreshFailed = true);
+      }
+    }, onError: (Object _) {});
     unawaited(_syncPendingReports());
   }
 
@@ -90,6 +104,8 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
         ownerId: widget.profile.id,
       );
       _notificationProvider.dispose();
+      _reportRefreshFailed = false;
+      _hasSavedReports = false;
       _notificationProvider = MaintenanceProvider(
         MaintenanceRepository(widget.profile.id),
       );
@@ -114,6 +130,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
     final store = _databaseService;
     final version = ++_reportLoadVersion;
     List<Map<String, dynamic>> reports = [];
+    bool hasCache = false;
 
     // Read submitted reports from SQLite first
     try {
@@ -121,6 +138,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       await store.readCachedJson('submitted_reports');
 
       if (cached is List) {
+        hasCache = true;
         reports = cached
             .whereType<Map>()
             .map((row) => Map<String, dynamic>.from(row))
@@ -130,13 +148,21 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       debugPrint('LOCAL REPORT LOAD FAILED: $error');
     }
 
+    if (mounted &&
+        version == _reportLoadVersion &&
+        _databaseService.ownerId == store.ownerId) {
+      setState(() => _hasSavedReports = hasCache);
+    }
+
     // Combine submitted reports and queued reports
     final merged = await _mergePendingReports(
       reports,
       store,
     );
     // Refresh Supabase data in the background
-    unawaited(_refreshRemoteReports(store, version));
+    if (mounted && version == _reportLoadVersion) {
+      unawaited(_refreshRemoteReports(store, version));
+    }
     return merged;
   }
 
@@ -151,6 +177,10 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       if (connectivity.every(
             (result) => result == ConnectivityResult.none,
       )) {
+        if (mounted && version == _reportLoadVersion &&
+            _databaseService.ownerId == store.ownerId) {
+          setState(() => _reportRefreshFailed = true);
+        }
         return;
       }
 
@@ -163,10 +193,8 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
           .from('facility_reports')
           .select(
         'id, client_request_id, report_code, '
-            'description, photo_path, status, created_at, '
-            'facility_locations(name), '
-            'facility_rooms(name), '
-            'facility_categories(name)',
+            'description, photo_path, status, created_at, updated_at, '
+            '${AccountService.reportFacilityColumns}',
       )
           .eq('reporter_id', store.ownerId)
           .order('created_at', ascending: false)
@@ -205,6 +233,8 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       // Display latest report statuses
       setState(() {
         _reports = Future.value(merged);
+        _hasSavedReports = true;
+        _reportRefreshFailed = false;
       });
 
       debugPrint(
@@ -212,6 +242,10 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       );
     } catch (error) {
       debugPrint('REMOTE REPORT LOAD FAILED: $error');
+      if (mounted && version == _reportLoadVersion &&
+          _databaseService.ownerId == store.ownerId) {
+        setState(() => _reportRefreshFailed = true);
+      }
     }
   }
 
@@ -251,39 +285,78 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _syncPendingReports() async {
-    if (_syncingReports || _editingQueuedReport) return;
-    _syncingReports = true;
-    try {
-      final connectivity = await _connectivity.checkConnectivity();
-      if (!connectivity.any((result) => result != ConnectivityResult.none)) {
-        return;
-      }
-      final store = _databaseService;
-      final pending = await _loadQueuedReports(store);
-      for (final report in pending) {
-        if (!mounted || widget.service.auth.currentUser?.id != store.ownerId) break;
-        try {
-          debugPrint('SYNC START: ${report.requestId}');
-          await widget.service.syncQueuedReport(store, report);
-          debugPrint('SYNC SUCCESS: ${report.requestId}');
-        } catch (error, stackTrace) {
-          debugPrint('SYNC FAILED: ${report.requestId}');
-          debugPrint('ERROR TYPE: ${error.runtimeType}');
-          debugPrint('ERROR MESSAGE: $error');
-          debugPrintStack(stackTrace: stackTrace);
-          continue;
+  Future<void> _syncPendingReports({bool showResult = false}) async {
+    if (_syncingReports || _editingQueuedReport) {
+      if (showResult) {
+        _syncAgain = true;
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Report saved locally and waiting to sync.')),
+          );
         }
       }
+      return;
+    }
+    _syncingReports = true;
+    final store = _databaseService;
+    int synced = 0;
+    int duplicates = 0;
+    bool hasPending = false;
+    try {
+      final connectivity = await _connectivity.checkConnectivity();
+      if (connectivity.any((result) => result != ConnectivityResult.none)) {
+        final pending = await _loadQueuedReports(store);
+        for (final report in pending) {
+          if (!mounted || widget.service.auth.currentUser?.id != store.ownerId) break;
+          try {
+            await widget.service.syncQueuedReport(store, report);
+            synced++;
+          } on DuplicateReportException {
+            try {
+              await widget.service.restoreDuplicateReportAsDraft(store, report);
+              duplicates++;
+            } catch (error) {
+              // A failed SQLite transaction keeps the entire queue entry.
+              debugPrint('Could not restore duplicate draft: $error');
+            }
+          } catch (error, stackTrace) {
+            debugPrint('SYNC FAILED: ${report.requestId}: $error');
+            debugPrintStack(stackTrace: stackTrace);
+          }
+        }
+      }
+      hasPending = (await _loadQueuedReports(store)).isNotEmpty;
+    } catch (_) {
+      // Keep queued reports locally and retry on the next connection/resume.
+      hasPending = true;
+    } finally {
       if (mounted && _databaseService.ownerId == store.ownerId) {
         setState(() {
           _reports = _loadReports();
+          if (duplicates > 0) _drafts = _loadDrafts();
         });
+        if (duplicates > 0) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('A matching report is already pending or in progress. '
+                  'Your duplicate report was not submitted and has been saved to Drafts.'),
+            ),
+          );
+        } else if (showResult && (hasPending || synced > 0)) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(hasPending
+                  ? 'Some reports are saved locally and waiting to sync.'
+                  : 'Report submitted successfully.'),
+            ),
+          );
+        }
       }
-    } catch (_) {
-      // Keep queued reports locally and retry on the next connectivity/resume event.
-    } finally {
       _syncingReports = false;
+      if (_syncAgain && mounted && !_editingQueuedReport) {
+        _syncAgain = false;
+        unawaited(_syncPendingReports(showResult: true));
+      }
     }
   }
 
@@ -301,29 +374,41 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
   }
 
   Future<void> _openDraftEditor([Draft? draft]) async {
-    final result = await Navigator.of(context).push<DraftEditorResult>(
-      MaterialPageRoute(
-        builder: (editorContext) => DraftEditor(
+    final exit = await Navigator.of(context).push<DraftEditorExit>(
+      MaterialPageRoute<DraftEditorExit>(
+        builder: (_) => DraftEditor(
           store: _databaseService,
           service: widget.service,
           draft: draft,
-          bottomNavigationBar: _StudentNavigationBar(
+          bottomNavigationBarBuilder: (onSelected) => _StudentNavigationBar(
             selectedIndex: draft == null ? 2 : 3,
-            onSelected: (index) {
-              Navigator.of(editorContext).pop();
-              if (index == 2) {
-                Future<void>.delayed(Duration.zero, () {
-                  if (mounted) _openDraftEditor();
-                });
-              } else {
-                _selectDestination(index);
-              }
-            },
+            onSelected: onSelected,
           ),
         ),
       ),
     );
     if (!mounted) return;
+    if (exit == null) {
+      // Facility options may have refreshed while the editor was open.
+      _reloadReports();
+      return;
+    }
+
+    final result = exit.result;
+    final destination = exit.destination;
+    if (destination != null) {
+      // The editor saves its draft before returning here.
+      if (result == DraftEditorResult.saved) {
+        // Selecting Drafts reloads the list itself.
+        if (destination != 3) _reloadDrafts();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Report saved to Drafts.')),
+        );
+      }
+      await _selectDestination(destination);
+      return;
+    }
+
     if (result != null) {
       setState(() {
         final wasSubmitted =
@@ -334,19 +419,8 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
         if (wasSubmitted) _reports = _loadReports();
       });
       if (result == DraftEditorResult.submittedOffline) {
-        await _syncPendingReports();
-        if (!mounted) return;
-        final pending = await _loadQueuedReports(_databaseService);
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              pending.isEmpty
-                  ? 'Report submitted successfully.'
-                  : 'Some reports are saved locally and waiting to sync.',
-            ),
-          ),
-        );
+        // The sync function reports the actual outcome, including duplicates.
+        await _syncPendingReports(showResult: true);
       }
     }
   }
@@ -423,7 +497,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       return;
     }
     setState(() => _selectedIndex = index);
-    if (index == 1) _reloadReports();
+    if (index == 0 || index == 1) _reloadReports();
     if (index == 3) _reloadDrafts();
   }
 
@@ -452,6 +526,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
     future: _reports,
     builder: (context, snapshot) {
       final reports = snapshot.data ?? const <Map<String, dynamic>>[];
+      final cacheMessage = _reportCacheMessage(context);
       final total = reports.length;
       final inProgress = reports
           .where((r) => r['status'] == 'in_progress')
@@ -488,6 +563,10 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
             style: TextStyle(color: XiuTaColors.secondaryInk, fontSize: 14),
           ),
           const SizedBox(height: 18),
+          if (cacheMessage != null) ...[
+            OfflineNotice(cacheMessage),
+            const SizedBox(height: 10),
+          ],
           const _WelcomeCard(),
           const SizedBox(height: 22),
           Row(
@@ -564,6 +643,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
 
   Widget _history() => _ReportsPage(
     reports: _reports,
+    cacheMessage: _reportCacheMessage(context),
     onRetry: _reloadReports,
     onOpen: _showReportDetails,
   );
@@ -584,16 +664,66 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
     onSignOut: widget.onSignOut,
   );
 
+  // Save status/name changes without overwriting other, more recently
+  // refreshed report fields. Invalidate older in-flight list refreshes.
+  Future<void> _reportChanged(
+      Map<String, dynamic> report,
+      Map<String, dynamic> changes,
+      ) async {
+    if (!mounted) return;
+    final store = _databaseService;
+    final version = ++_reportLoadVersion;
+    try {
+      final cached = await store.readCachedJson('submitted_reports');
+      final rows = cached is List
+          ? cached.whereType<Map>()
+          .map((row) => Map<String, dynamic>.from(row)).toList()
+          : <Map<String, dynamic>>[];
+      final index = rows.indexWhere((row) => row['id'] == report['id']);
+      if (index == -1) {
+        rows.add(report);
+      } else {
+        rows[index] = {...rows[index], ...changes};
+      }
+      if (!mounted || _databaseService.ownerId != store.ownerId) return;
+      await store.cacheJson('submitted_reports', rows);
+    } catch (error) {
+      debugPrint('Could not cache updated report: $error');
+    }
+    if (mounted && _databaseService.ownerId == store.ownerId) {
+      // Keep the confirmed status visible even if SQLite cannot be updated.
+      final previous = _reports;
+      setState(() {
+        _reports = previous.then((rows) {
+          final latest = rows.where((row) => row['id'] == report['id']).toList();
+          if (latest.isEmpty) return [report, ...rows];
+          return rows.map((row) => row['id'] == report['id']
+              ? {...row, ...changes} : row).toList();
+        });
+      });
+      if (version == _reportLoadVersion &&
+          !OfflineStatus.of(context, listen: false)) {
+        unawaited(_refreshRemoteReports(store, version));
+      }
+    }
+  }
+
   Future<void> _showReportDetails(Map<String, dynamic> report) async {
     if (report['is_offline_pending'] == true) {
       await _editQueuedReport(report);
       return;
     }
+    final ownerId = _databaseService.ownerId;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (detailsContext) => _ReportDetailsPage(
           service: widget.service,
           report: report,
+          onReportChanged: (updated, changes) async {
+            if (mounted && _databaseService.ownerId == ownerId) {
+              await _reportChanged(updated, changes);
+            }
+          },
           bottomNavigationBar: _StudentNavigationBar(
             selectedIndex: 1,
             onSelected: (index) {
@@ -832,6 +962,29 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
         return;
       }
 
+      // Do not change a queued report to an already reported combination.
+      await service.checkReportDuplicate(
+        locationId: changes['location_id'] as String,
+        roomId: changes['room_id'] as String,
+        categoryId: changes['category_id'] as String,
+      );
+      final otherQueued = await store.read(
+        'pending_reports',
+        where: 'request_id <> ? AND location_id = ? AND room_id = ? AND category_id = ?',
+        whereArgs: [
+          original.requestId,
+          changes['location_id'],
+          changes['room_id'],
+          changes['category_id'],
+        ],
+      );
+      if (otherQueued.isNotEmpty) {
+        throw const DuplicateReportException(
+          'You already have a matching report waiting to sync.',
+        );
+      }
+      if (!mounted || service.auth.currentUser?.id != store.ownerId) return;
+
       // Update only the selected facility fields
       final db = await store.database;
       final count = await db.update(
@@ -852,6 +1005,12 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
           content: Text('Report updated. Retrying sync.'),
         ),
       );
+    } on DuplicateReportException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message)),
+        );
+      }
     } catch (error) {
       debugPrint('EDIT QUEUED REPORT FAILED: $error');
       if (mounted) {
@@ -885,31 +1044,148 @@ class _ReportDetailsPage extends StatefulWidget {
   const _ReportDetailsPage({
     required this.service,
     required this.report,
+    required this.onReportChanged,
     this.bottomNavigationBar,
   });
   final AccountService service;
   final Map<String, dynamic> report;
+  final Future<void> Function(
+      Map<String, dynamic> report,
+      Map<String, dynamic> changes,
+      ) onReportChanged;
   final Widget? bottomNavigationBar;
 
   @override
   State<_ReportDetailsPage> createState() => _ReportDetailsPageState();
 }
 
-class _ReportDetailsPageState extends State<_ReportDetailsPage> {
-  late final Future<List<Map<String, dynamic>>> _history = _loadHistory();
-  late final Future<List<String?>> _photoUrls = _loadPhotos();
+class _SavedReportHistory {
+  const _SavedReportHistory(this.events, {
+    required this.available, required this.cached,
+  });
 
-  Future<List<Map<String, dynamic>>> _loadHistory() async {
-    final rows = await widget.service.supabase
-        .from('report_status_history')
-        .select('old_status,new_status,remark,created_at')
-        .eq('report_id', widget.report['id'] as String)
-        .order('created_at');
-    return reportProgressUpdates(rows, (row) => row['new_status'] as String?);
+  final List<Map<String, dynamic>> events;
+  final bool available;
+  final bool cached;
+}
+
+class _ReportDetailsPageState extends State<_ReportDetailsPage> {
+  late final Map<String, dynamic> _report = Map.of(widget.report);
+  bool _checkingStatus = false;
+  late Future<_SavedReportHistory> _history = _loadHistory();
+  late Future<List<String?>> _photoUrls = _loadPhotos();
+  bool? _lastOffline;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final offline = OfflineStatus.of(context);
+    if (!offline && _lastOffline != false) {
+      if (_lastOffline == true) {
+        _history = _loadHistory();
+        _photoUrls = _loadPhotos();
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_refreshStatus());
+      });
+    }
+    _lastOffline = offline;
   }
 
+  Future<void> _applyStatus(Map<String, dynamic> status) async {
+    if (!mounted) return;
+    final statusChanged = _report['status'] != status['status'];
+    final changes = <String, dynamic>{};
+    for (final entry in status.entries) {
+      final value = entry.value;
+      // Compare the linked names, even when the report status is unchanged.
+      // A missing/inaccessible relation must not erase a known cached name.
+      if (entry.key == 'facility_locations' ||
+          entry.key == 'facility_rooms' ||
+          entry.key == 'facility_categories') {
+        final old = _report[entry.key];
+        if (value is Map && value['name'] is String &&
+            (old is! Map || old['name'] != value['name'])) {
+          changes[entry.key] = value;
+        }
+      } else if (_report[entry.key] != value) {
+        changes[entry.key] = value;
+      }
+    }
+    if (changes.isEmpty) return;
+    setState(() {
+      _report.addAll(changes);
+      if (statusChanged) _history = _loadHistory();
+    });
+    await widget.onReportChanged(Map<String, dynamic>.of(_report), changes);
+  }
+
+  Future<void> _refreshStatus() async {
+    if (_checkingStatus ||
+        OfflineStatus.of(context, listen: false)) return;
+    setState(() => _checkingStatus = true);
+    try {
+      final latest = await widget.service.getOwnReportStatus(_report['id'] as String);
+      if (latest != null && mounted) await _applyStatus(latest);
+    } catch (_) {
+      // Keep saved report details if the server cannot be reached.
+    } finally {
+      if (mounted) setState(() => _checkingStatus = false);
+    }
+  }
+
+  Future<_SavedReportHistory> _loadHistory() async {
+    final offline = OfflineStatus.of(context, listen: false);
+    final ownerId = widget.service.auth.currentUser?.id;
+    final reportId = widget.report['id'] as String;
+    if (ownerId == null) {
+      return const _SavedReportHistory([], available: false, cached: true);
+    }
+    final store = DatabaseService(ownerId: ownerId);
+    final key = 'report_progress_$reportId';
+    List<Map<String, dynamic>>? saved;
+    try {
+      final cached = await store.readCachedJson(key);
+      if (cached is List) {
+        saved = cached.whereType<Map>()
+            .map((row) => Map<String, dynamic>.from(row)).toList();
+      }
+    } catch (_) {
+      // The report itself may still be available from the report list.
+    }
+
+    if (!offline && mounted) {
+      try {
+        final rows = await widget.service.supabase
+            .from('report_status_history')
+            .select('old_status,new_status,remark,created_at')
+            .eq('report_id', reportId)
+            .order('created_at')
+            .timeout(const Duration(seconds: 10));
+        final events = reportProgressUpdates(
+          rows, (row) => row['new_status'] as String?,
+        );
+        if (widget.service.auth.currentUser?.id != ownerId) {
+          return const _SavedReportHistory([], available: false, cached: true);
+        }
+        try {
+          await store.cacheJson(key, events);
+        } catch (_) {}
+        return _SavedReportHistory(events, available: true, cached: false);
+      } catch (error) {
+        debugPrint('Report progress refresh failed: $error');
+      }
+    }
+    if (widget.service.auth.currentUser?.id != ownerId) {
+      return const _SavedReportHistory([], available: false, cached: true);
+    }
+    return _SavedReportHistory(
+      saved ?? [], available: saved != null, cached: true,
+    );
+  }
 
   Future<List<String?>> _loadPhotos() async {
+    if (OfflineStatus.of(context, listen: false)) return [];
     final paths = <String>{};
 
     // Retrieve original single photo
@@ -954,57 +1230,61 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
   }
 
 
-  Widget _photoGallery() => FutureBuilder<List<String?>>(
-    future: _photoUrls,
-    builder: (context, snapshot) {
-      if (snapshot.connectionState == ConnectionState.waiting) {
-        return const Center(child: CircularProgressIndicator());
-      }
-      final urls = snapshot.data ?? [];
-      if (urls.isEmpty) return const Text('No photos attached');
-      return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-                'Attached photos (${urls.length})',
-                style: const TextStyle(fontWeight: FontWeight.w800)
-            ),
-            const SizedBox(height: 8),
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 150, crossAxisSpacing: 8, mainAxisSpacing: 8),
-              itemCount: urls.length,
-              itemBuilder: (context, index) {
-                final url = urls[index];
-                return ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: InkWell(
-                      onTap: url == null ? null : () => Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                              builder: (_) => _StudentPhotoViewer(urls: urls, initialIndex: index)
-                          )
-                      ),
-                      child: url == null ? const Icon(Icons.broken_image_outlined) : Image.network(
-                          url,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined)
-                      ),
-                    )
-                );
-              },
-            ),
-            const SizedBox(height: 5),
-            const Text('Tap a photo to enlarge'),
-          ]
+  Widget _photoGallery() =>
+      OfflineStatus.of(context)
+          ? const Text('Photos require an Internet connection.')
+          : FutureBuilder<List<String?>>(
+        future: _photoUrls,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final urls = snapshot.data ?? [];
+          if (urls.isEmpty) return const Text('No photos attached');
+          return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                    'Attached photos (${urls.length})',
+                    style: const TextStyle(fontWeight: FontWeight.w800)
+                ),
+                const SizedBox(height: 8),
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 150, crossAxisSpacing: 8, mainAxisSpacing: 8),
+                  itemCount: urls.length,
+                  itemBuilder: (context, index) {
+                    final url = urls[index];
+                    return ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: InkWell(
+                          onTap: url == null ? null : () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => _StudentPhotoViewer(urls: urls, initialIndex: index)
+                              )
+                          ),
+                          child: url == null ? const Icon(Icons.broken_image_outlined) : Image.network(
+                              url,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined)
+                          ),
+                        )
+                    );
+                  },
+                ),
+                const SizedBox(height: 5),
+                const Text('Tap a photo to enlarge'),
+              ]
+          );
+        },
       );
-    },
-  );
 
   @override
   Widget build(BuildContext context) {
-    final report = widget.report;
+    final report = _report;
+    final offline = OfflineStatus.of(context);
     final location =
         (report['facility_locations'] as Map?)?['name'] as String? ?? '';
     final room = (report['facility_rooms'] as Map?)?['name'] as String? ?? '';
@@ -1021,7 +1301,15 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
         backgroundColor: XiuTaColors.background,
         centerTitle: true,
         title: const XiuTaPageLogo(),
-        actions: [const SizedBox(width: 48)],
+        actions: [
+          IconButton(
+            tooltip: 'Refresh report',
+            onPressed: offline || _checkingStatus
+                ? null
+                : _refreshStatus,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 4, 18, 24),
@@ -1158,11 +1446,21 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                FutureBuilder<List<Map<String, dynamic>>>(
+                FutureBuilder<_SavedReportHistory>(
                   future: _history,
                   builder: (context, snapshot) {
-                    final events =
-                        snapshot.data ?? const <Map<String, dynamic>>[];
+                    final history = snapshot.data;
+                    if (history == null &&
+                        snapshot.connectionState == ConnectionState.waiting) {
+                      return const LinearProgressIndicator();
+                    }
+                    if (history == null || !history.available) {
+                      return Text(
+                        'Full progress is unavailable. Last saved status: '
+                            '${_statusLabel(report['status'] as String? ?? '')}.',
+                      );
+                    }
+                    final events = history.events;
                     final steps = <Map<String, dynamic>>[
                       {
                         'new_status': 'pending',
@@ -1173,7 +1471,12 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
                       ...events,
                     ];
                     return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (history.cached && !offline) ...[
+                          const OfflineNotice('Showing saved report progress.'),
+                          const SizedBox(height: 8),
+                        ],
                         for (var index = 0; index < steps.length; index++)
                           _progressLine(
                             context,
@@ -1189,10 +1492,15 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
           ),
           if (report['status'] == 'completed') ...[
             const SizedBox(height: 12),
+            if (offline) ...[
+              const OfflineNotice('An Internet connection is needed to submit feedback.'),
+              const SizedBox(height: 8),
+            ],
             ReportFeedback(
               key: ValueKey(report['id']),
               client: widget.service.supabase,
               reportId: report['id'] as String,
+              readOnly: offline,
             ),
           ],
         ],
@@ -1645,8 +1953,10 @@ class _ReportsPage extends StatefulWidget {
     required this.reports,
     required this.onRetry,
     required this.onOpen,
+    this.cacheMessage,
   });
   final Future<List<Map<String, dynamic>>> reports;
+  final String? cacheMessage;
   final VoidCallback onRetry;
   final ValueChanged<Map<String, dynamic>> onOpen;
 
@@ -1725,6 +2035,10 @@ class _ReportsPageState extends State<_ReportsPage> {
                     ),
                   ),
                   const SizedBox(height: 12),
+                  if (widget.cacheMessage != null) ...[
+                    OfflineNotice(widget.cacheMessage!),
+                    const SizedBox(height: 10),
+                  ],
                   Wrap(
                     spacing: 7,
                     children: [

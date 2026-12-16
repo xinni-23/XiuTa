@@ -1,8 +1,8 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'package:mad_assignment_xiuta/app_colors.dart';
 import 'package:mad_assignment_xiuta/accounts/account_widgets.dart';
@@ -16,25 +16,24 @@ import 'package:mad_assignment_xiuta/accounts/account_service.dart';
 import 'package:mad_assignment_xiuta/accounts/admin_accounts.dart';
 import 'package:mad_assignment_xiuta/admin/admin_profile.dart';
 
-// ==========================================
-// ADMIN HOME PAGE
-// ==========================================
 class AdminHomePage extends StatelessWidget {
   final AccountService service;
   final AccountProfile profile;
   final Future<void> Function() onSignOut;
+  final VoidCallback onRefreshAccount;
   const AdminHomePage({
     super.key,
     required this.service,
     required this.profile,
     required this.onSignOut,
+    required this.onRefreshAccount,
   });
 
   @override
   Widget build(BuildContext context) {
-    final userId = Supabase.instance.client.auth.currentUser?.id;
+    final userId = service.auth.currentUser?.id;
 
-    if (userId == null) {
+    if (userId == null || userId != profile.id) {
       return const Scaffold(
         body: Center(
           child: Text('Please sign in again.'),
@@ -52,6 +51,7 @@ class AdminHomePage extends StatelessWidget {
         ChangeNotifierProvider(
           create: (_) => MaintenanceProvider(
             MaintenanceRepository(userId),
+            offlineStatus: context.read<OfflineStatus?>(),
           )..loadFacilities(),
         ),
       ],
@@ -59,22 +59,22 @@ class AdminHomePage extends StatelessWidget {
         service: service,
         profile: profile,
         onSignOut: onSignOut,
+        onRefreshAccount: onRefreshAccount,
       ),
     );
   }
 }
 
-// ==========================================
-// ADMIN NAVIGATION
-// ==========================================
 class _AdminNavigation extends StatefulWidget {
   final AccountService service;
   final AccountProfile profile;
   final Future<void> Function() onSignOut;
+  final VoidCallback onRefreshAccount;
   const _AdminNavigation({
     required this.service,
     required this.profile,
     required this.onSignOut,
+    required this.onRefreshAccount,
   });
 
   @override
@@ -85,6 +85,24 @@ class _AdminNavigation extends StatefulWidget {
 class _AdminNavigationState extends State<_AdminNavigation> {
 
   int _index = 0;
+  bool? _lastOffline;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final offline = OfflineStatus.of(context);
+    final changed = _lastOffline != null && _lastOffline != offline;
+    _lastOffline = offline;
+    if (changed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(context.read<AdminReportProvider>().loadReports());
+        final maintenance = context.read<MaintenanceProvider>();
+        unawaited(maintenance.loadFacilities());
+        unawaited(maintenance.loadAnnouncements());
+      });
+    }
+  }
 
   // Open admin profile
   Future<void> _openProfile() async {
@@ -104,6 +122,11 @@ class _AdminNavigationState extends State<_AdminNavigation> {
     setState(() {
       _index = index;
     });
+    // The pages stay alive in an IndexedStack. Reload reports when returning
+    // from Facility Management so their linked names are not stale.
+    if (index == 0 || index == 1) {
+      unawaited(context.read<AdminReportProvider>().loadReports());
+    }
   }
 
   @override
@@ -123,6 +146,7 @@ class _AdminNavigationState extends State<_AdminNavigation> {
       AdminAccountsPage(
         service: widget.service,
         onProfile: _openProfile,
+        offline: widget.profile.isCached,
       ),
       AnnouncementsPage(
         onProfile: _openProfile,
@@ -133,9 +157,34 @@ class _AdminNavigationState extends State<_AdminNavigation> {
       resizeToAvoidBottomInset: true,
       body: SafeArea(
         bottom: false,
-        child: IndexedStack(
-          index: _index,
-          children: pages,
+        child: Column(
+          children: [
+            if (widget.profile.isCached && !OfflineStatus.of(context))
+              Container(
+                color: XiuTaColors.pinkPale,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: [
+                    const Icon(Icons.cloud_off_outlined, size: 18),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text('Reconnect to verify your account.',
+                          style: TextStyle(fontSize: 12)),
+                    ),
+                    TextButton(
+                      onPressed: widget.onRefreshAccount,
+                      child: const Text('Reconnect'),
+                    ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: IndexedStack(
+                index: _index,
+                children: pages,
+              ),
+            ),
+          ],
         ),
       ),
       // Bottom navigation for portrait and landscape

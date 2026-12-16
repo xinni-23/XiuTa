@@ -21,6 +21,15 @@ class _AdminReportDetailsPageState extends State<AdminReportDetailsPage> {
   int _section = 0;
   int _feedbackRevision = 0;
 
+  @override
+  void initState() {
+    super.initState();
+    // Refresh the shared report snapshot when opening an existing report.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) context.read<AdminReportProvider>().loadReports();
+    });
+  }
+
   Future<void> _openUpdate(AdminReportProvider provider) async {
     await Navigator.push(
       context,

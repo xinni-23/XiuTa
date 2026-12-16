@@ -1,6 +1,12 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' show ClientException;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:mad_assignment_xiuta/accounts/account_service.dart';
+import 'package:mad_assignment_xiuta/accounts/account_widgets.dart';
 import 'package:mad_assignment_xiuta/database_service.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_model.dart';
 
@@ -8,9 +14,6 @@ const duplicateFacilityLocationMessage = 'This facility location already exists.
 const duplicateFacilityAreaMessage = 'This area already exists in this location.';
 const duplicateFacilityCategoryMessage = 'This facility category already exists.';
 
-// ==========================================
-// MAINTENANCE REPOSITORY
-// ==========================================
 class MaintenanceRepository {
   final supabase = Supabase.instance.client;
   final DatabaseService local;
@@ -18,18 +21,12 @@ class MaintenanceRepository {
   MaintenanceRepository(String userId)
       : local = DatabaseService(ownerId: userId);
 
-
-  // ========================================
-  // COMMON DATABASE FUNCTIONS
-  // ========================================
-  // Make sure the current account is correct
   void _checkUser() {
     if (supabase.auth.currentUser?.id != local.ownerId) {
       throw StateError('Invalid user session.');
     }
   }
 
-  // Convert empty description to null
   String? _optionalText(String? value) {
     final text = value?.trim();
 
@@ -107,12 +104,50 @@ class MaintenanceRepository {
     });
   }
 
+  // Compare names/codes without case differences or unnecessary spaces.
+  String _duplicateKey(String value) =>
+      value.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+
+  // Check all existing records, including inactive records.
+  // Rooms are unique within their venue, while venues/categories are global.
+  Future<void> _saveUniqueFacility({
+    required String table,
+    required String name,
+    String? code,
+    String? locationId,
+    String? excludingId,
+    required String duplicateMessage,
+    required Future<void> Function() save,
+  }) async {
+    final nameKey = _duplicateKey(name);
+    final codeKey = code == null ? null : _duplicateKey(code);
+    final records = await _getRemote(table);
+
+    final duplicate = records.any((record) {
+      if (excludingId != null && record['id'] == excludingId) return false;
+      if (locationId != null && record['location_id'] != locationId) return false;
+      return _duplicateKey(record['name'] as String) == nameKey ||
+          (codeKey != null &&
+              _duplicateKey(record['code'] as String) == codeKey);
+    });
+
+    if (duplicate) throw ArgumentError(duplicateMessage);
+
+    try {
+      await save();
+    } on PostgrestException catch (error) {
+      // The unique indexes catch simultaneous writes from another admin.
+      if (error.code != '23505') rethrow;
+      throw ArgumentError(duplicateMessage);
+    }
+  }
+
   // Insert a remote Supabase record
   Future<void> _insertRemote(
       String table,
       Map<String, dynamic> data,
       ) async {
-    _checkUser();
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
 
     await supabase
         .from(table)
@@ -128,7 +163,7 @@ class MaintenanceRepository {
       String id,
       Map<String, dynamic> data,
       ) async {
-    _checkUser();
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
 
     await supabase
         .from(table)
@@ -183,31 +218,18 @@ class MaintenanceRepository {
       String? description,
       ) async {
     _validateRequired([name, code]);
-    _checkUser();
-    final locationName = name.trim();
-    final locationCode = code.trim();
-    const table = 'facility_locations';
-    final locations = supabase.from(table);
-
-    final matches = await Future.wait([
-      locations.select('id').eq('name', locationName).limit(1),
-      locations.select('id').eq('code', locationCode).limit(1),
-    ]).timeout(const Duration(seconds: 10));
-    if (matches.any((rows) => rows.isNotEmpty)) {
-      throw ArgumentError(duplicateFacilityLocationMessage);
-    }
-
-    try {
-      await _insertRemote(table, {
-        'name': locationName,
-        'code': locationCode,
+    await _saveUniqueFacility(
+      table: 'facility_locations',
+      name: name,
+      code: code,
+      duplicateMessage: duplicateFacilityLocationMessage,
+      save: () => _insertRemote('facility_locations', {
+        'name': name.trim(),
+        'code': code.trim(),
         'description': _optionalText(description),
         'is_active': true,
-      });
-    } on PostgrestException catch (error) {
-      if (error.code != '23505') rethrow;
-      throw ArgumentError(duplicateFacilityLocationMessage);
-    }
+      }),
+    );
   }
 
   // Update location
@@ -220,15 +242,18 @@ class MaintenanceRepository {
       }
       ) async {
     _validateRequired([name, code]);
-    await _updateRemote(
-      'facility_locations',
-      id,
-      {
+    await _saveUniqueFacility(
+      table: 'facility_locations',
+      name: name,
+      code: code,
+      excludingId: id,
+      duplicateMessage: duplicateFacilityLocationMessage,
+      save: () => _updateRemote('facility_locations', id, {
         'name': name.trim(),
         if (isActive != null) 'is_active': isActive,
         'code': code.trim(),
         'description': _optionalText(description),
-      },
+      }),
     );
   }
 
@@ -290,14 +315,19 @@ class MaintenanceRepository {
       String code,
       ) async {
     _validateRequired([locationId, name, code]);
-    await _saveRoom(locationId, name, code, () {
-      return _insertRemote('facility_rooms', {
+    await _saveUniqueFacility(
+      table: 'facility_rooms',
+      name: name,
+      code: code,
+      locationId: locationId,
+      duplicateMessage: duplicateFacilityAreaMessage,
+      save: () => _insertRemote('facility_rooms', {
         'location_id': locationId,
         'name': name.trim(),
         'code': code.trim(),
         'is_active': true,
-      });
-    });
+      }),
+    );
   }
 
   // Update room
@@ -310,50 +340,20 @@ class MaintenanceRepository {
       }
       ) async {
     _validateRequired([locationId, name, code]);
-    await _saveRoom(locationId, name, code, () {
-      return _updateRemote('facility_rooms', id, {
+    await _saveUniqueFacility(
+      table: 'facility_rooms',
+      name: name,
+      code: code,
+      locationId: locationId,
+      excludingId: id,
+      duplicateMessage: duplicateFacilityAreaMessage,
+      save: () => _updateRemote('facility_rooms', id, {
         'location_id': locationId,
         'name': name.trim(),
         if (isActive != null) 'is_active': isActive,
         'code': code.trim(),
-      });
-    }, excludingId: id);
-  }
-
-  Future<void> _saveRoom(
-    String locationId,
-    String name,
-    String code,
-    Future<void> Function() save, {
-    String? excludingId,
-  }) async {
-    _checkUser();
-    final rooms = supabase.from('facility_rooms');
-
-    Future<bool> exists(String column, String value) async {
-      var query = rooms
-          .select('id')
-          .eq('location_id', locationId)
-          .eq(column, value.trim());
-      if (excludingId != null) query = query.neq('id', excludingId);
-      final matches = await query.limit(1);
-      return matches.isNotEmpty;
-    }
-
-    final matches = await Future.wait([
-      exists('name', name),
-      exists('code', code),
-    ]).timeout(const Duration(seconds: 10));
-    if (matches.any((match) => match)) {
-      throw ArgumentError(duplicateFacilityAreaMessage);
-    }
-
-    try {
-      await save();
-    } on PostgrestException catch (error) {
-      if (error.code != '23505') rethrow;
-      throw ArgumentError(duplicateFacilityAreaMessage);
-    }
+      }),
+    );
   }
 
   // Deactivate or reactivate room
@@ -413,9 +413,11 @@ class MaintenanceRepository {
       String? description,
       ) async {
     _validateRequired([name]);
-    await _saveCategory(
-      name,
-      () => _insertRemote('facility_categories', {
+    await _saveUniqueFacility(
+      table: 'facility_categories',
+      name: name,
+      duplicateMessage: duplicateFacilityCategoryMessage,
+      save: () => _insertRemote('facility_categories', {
         'name': name.trim(),
         'description': _optionalText(description),
         'is_active': true,
@@ -432,37 +434,17 @@ class MaintenanceRepository {
       }
       ) async {
     _validateRequired([name]);
-    await _saveCategory(
-      name,
-      () => _updateRemote('facility_categories', id, {
+    await _saveUniqueFacility(
+      table: 'facility_categories',
+      name: name,
+      excludingId: id,
+      duplicateMessage: duplicateFacilityCategoryMessage,
+      save: () => _updateRemote('facility_categories', id, {
         'name': name.trim(),
         if (isActive != null) 'is_active': isActive,
         'description': _optionalText(description),
       }),
-      excludingId: id,
     );
-  }
-
-  Future<void> _saveCategory(
-    String name,
-    Future<void> Function() save, {
-    String? excludingId,
-  }) async {
-    _checkUser();
-    var query = supabase.from('facility_categories').select('id')
-        .eq('name', name.trim());
-    if (excludingId != null) query = query.neq('id', excludingId);
-    final matches = await query.limit(1).timeout(const Duration(seconds: 10));
-    if (matches.isNotEmpty) {
-      throw ArgumentError(duplicateFacilityCategoryMessage);
-    }
-
-    try {
-      await save();
-    } on PostgrestException catch (error) {
-      if (error.code != '23505') rethrow;
-      throw ArgumentError(duplicateFacilityCategoryMessage);
-    }
   }
 
   // Deactivate or reactivate category
@@ -513,11 +495,98 @@ class MaintenanceRepository {
           await txn.insert(entry.key, {...row, 'owner_id': local.ownerId});
         }
       }
+
+      // Keep already-saved report names consistent with this facility refresh.
+      // Use IDs, not the old name, and never change the report itself.
+      final directoryKeys = {
+        'facility_locations': 'report_locations',
+        'facility_rooms': 'report_rooms',
+        'facility_categories': 'report_categories',
+      };
+      final namesByTable = {
+        for (final table in directoryKeys.keys)
+          table: {
+            for (final row in tables[table]!)
+              row['id']: row['name'],
+          },
+      };
+
+      // Update the admin report directories, preserving cached entries that
+      // were not returned by this facility query.
+      for (final entry in directoryKeys.entries) {
+        final rows = await txn.query(
+          'local_cache',
+          where: 'owner_id = ? AND cache_key = ?',
+          whereArgs: [local.ownerId, entry.value],
+        );
+        if (rows.isEmpty) continue;
+        try {
+          final cached = jsonDecode(rows.first['json_value'] as String);
+          if (cached is! List) continue;
+          final directory = <Object?, Map<String, dynamic>>{
+            for (final row in cached.whereType<Map>())
+              row['id']: Map<String, dynamic>.from(row),
+            for (final row in tables[entry.key]!)
+              row['id']: row,
+          };
+          await txn.update(
+            'local_cache',
+            {'json_value': jsonEncode(directory.values.toList()),
+              'updated_at': DateTime.now().millisecondsSinceEpoch},
+            where: 'owner_id = ? AND cache_key = ?',
+            whereArgs: [local.ownerId, entry.value],
+          );
+        } on FormatException {
+          // A corrupt old report cache must not block facility caching.
+        }
+      }
+
+      // User report snapshots also contain names for offline display.
+      final reportRows = await txn.query(
+        'local_cache',
+        where: 'owner_id = ? AND cache_key = ?',
+        whereArgs: [local.ownerId, 'submitted_reports'],
+      );
+      if (reportRows.isNotEmpty) {
+        try {
+          final cached = jsonDecode(reportRows.first['json_value'] as String);
+          if (cached is List) {
+            final idByTable = {
+              'facility_locations': 'location_id',
+              'facility_rooms': 'room_id',
+              'facility_categories': 'category_id',
+            };
+            bool changed = false;
+            for (final report in cached.whereType<Map>()) {
+              for (final entry in idByTable.entries) {
+                final name = namesByTable[entry.key]![report[entry.value]];
+                final relation = report[entry.key];
+                if (name is String &&
+                    (relation is! Map || relation['name'] != name)) {
+                  report[entry.key] = {'name': name};
+                  changed = true;
+                }
+              }
+            }
+            if (changed) {
+              await txn.update(
+                'local_cache',
+                {'json_value': jsonEncode(cached),
+                  'updated_at': DateTime.now().millisecondsSinceEpoch},
+                where: 'owner_id = ? AND cache_key = ?',
+                whereArgs: [local.ownerId, 'submitted_reports'],
+              );
+            }
+          }
+        } on FormatException {
+          // The next successful report refresh will rebuild the cache.
+        }
+      }
     });
   }
 
   Future<void> saveRoomCategories(String roomId, List<String> categoryIds) async {
-    _checkUser();
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
     _validateRequired([roomId, ...categoryIds]);
     final existing = (await getRemoteRoomCategories())
         .where((x) => x.roomId == roomId)
@@ -533,7 +602,7 @@ class MaintenanceRepository {
       ).timeout(const Duration(seconds: 10));
     }
     if (removed.isNotEmpty) {
-      _checkUser();
+      await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
       await supabase.from('facility_room_categories').delete()
           .eq('room_id', roomId).inFilter('category_id', removed.toList())
           .timeout(const Duration(seconds: 10));
@@ -675,7 +744,7 @@ class MaintenanceRepository {
 
   // Delete announcement
   Future<void> deleteAnnouncement(String id) async {
-    _checkUser();
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
     _validateRequired([id]);
     await supabase
         .from('announcements')
@@ -782,7 +851,29 @@ class MaintenanceRepository {
 class MaintenanceProvider extends ChangeNotifier {
   final MaintenanceRepository repository;
 
-  MaintenanceProvider(this.repository);
+  final bool readOnly;
+  final OfflineStatus? offlineStatus;
+
+  MaintenanceProvider(
+      this.repository, {
+        this.readOnly = false,
+        this.offlineStatus,
+      }) {
+    _facilityOffline = readOnly || (offlineStatus?.isOffline ?? false);
+    isAnnouncementCache = readOnly;
+    offlineStatus?.addListener(_onConnectionChanged);
+  }
+
+  // Use the live connection status as well as the facility cache status.
+  // After reconnecting, keep facilities read-only until a successful refresh.
+  void _onConnectionChanged() {
+    if (_disposed) return;
+    if (offlineStatus?.isOffline == true) {
+      _facilityOffline = true;
+      errorMessage = 'Offline: showing saved facilities.';
+    }
+    notifyListeners();
+  }
 
   List<FacilityLocationModel> locations = [];
   List<FacilityRoomModel> rooms = [];
@@ -793,8 +884,22 @@ class MaintenanceProvider extends ChangeNotifier {
 
   bool isLoading = false;
   bool isSaving = false;
-  bool isOffline = false;
+  bool _facilityOffline = false;
+  bool get isOffline =>
+      readOnly || _facilityOffline || (offlineStatus?.isOffline ?? false);
   String? errorMessage;
+
+  // Duplicate validation is handled by the popup, not the Retry banner.
+  String? get facilityBannerMessage {
+    const duplicateMessages = {
+      duplicateFacilityLocationMessage,
+      duplicateFacilityAreaMessage,
+      duplicateFacilityCategoryMessage,
+      'This name or code already exists.',
+    };
+    return duplicateMessages.contains(errorMessage) ? null : errorMessage;
+  }
+
   bool _disposed = false;
 
   // Announcement states
@@ -819,6 +924,7 @@ class MaintenanceProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    offlineStatus?.removeListener(_onConnectionChanged);
     super.dispose();
   }
 
@@ -905,6 +1011,16 @@ class MaintenanceProvider extends ChangeNotifier {
         debugPrint('Local database error: $e');
       }
 
+      // Check the connection before refreshing remote data, including on Retry.
+      if (offlineStatus != null) await offlineStatus!.refresh();
+      if (_disposed) return;
+      // Do not attempt to fetch remote data while the device is offline.
+      if (readOnly || offlineStatus?.isOffline == true) {
+        _facilityOffline = true;
+        errorMessage = 'Offline: showing saved facilities.';
+        return;
+      }
+
       // Retrieve latest Supabase data
       try {
         final remoteLocations = await repository.getRemoteLocations();
@@ -918,7 +1034,8 @@ class MaintenanceProvider extends ChangeNotifier {
         locations = remoteLocations;
         rooms = remoteRooms;
         categories = remoteCategories;
-        isOffline = false;
+        _facilityOffline = offlineStatus?.isOffline ?? false;
+        errorMessage = _facilityOffline ? 'Offline: showing saved facilities.' : null;
         notifyListeners();
 
         // Update SQLite cache
@@ -931,7 +1048,7 @@ class MaintenanceProvider extends ChangeNotifier {
           debugPrint('Cache error: $e');
         }
       } catch (e) {
-        isOffline = true;
+        _facilityOffline = true;
         errorMessage =
         'Unable to refresh. Showing available saved data.';
         debugPrint('Remote database error: $e');
@@ -953,18 +1070,36 @@ class MaintenanceProvider extends ChangeNotifier {
       return false;
     }
 
+    if (isOffline || readOnly) {
+      errorMessage = 'Connect to the Internet and refresh before saving.';
+      notifyListeners();
+      return false;
+    }
+
     isSaving = true;
     errorMessage = null;
     notifyListeners();
 
     try {
-      // Save changes to Supabase
+      // Check again at submission time, even if the page was opened online.
+      if (offlineStatus != null) await offlineStatus!.refresh();
+      if (_disposed) return false;
+      if (isOffline) {
+        errorMessage = 'Connect to the Internet and refresh before saving.';
+        return false;
+      }
+
+      // Save changes to Supabase. Repository writes also verify online admin access.
       await action();
       // Refresh local and remote data
       if (!_disposed) {
         await _refreshFacilities();
       }
       return true;
+    } on AdminAccessException catch (e) {
+      if (e.offline) _facilityOffline = true;
+      errorMessage = e.message;
+      return false;
     } on PostgrestException catch (e) {
       if (e.code == '23505') {
         errorMessage = 'This name or code already exists.';
@@ -981,7 +1116,15 @@ class MaintenanceProvider extends ChangeNotifier {
       errorMessage = e.message.toString();
       return false;
     } catch (e) {
-      errorMessage = 'Unable to confirm the change. Refresh before retrying.';
+      if (e is TimeoutException ||
+          e is ClientException ||
+          e is AuthRetryableFetchException) {
+        _facilityOffline = true;
+        errorMessage =
+        'Connection unavailable. Refresh before retrying this change.';
+      } else {
+        errorMessage = 'Unable to confirm the change. Refresh before retrying.';
+      }
       debugPrint('Save error: $e');
       return false;
     } finally {
@@ -1237,6 +1380,11 @@ class MaintenanceProvider extends ChangeNotifier {
       } catch (error) {
         debugPrint('Local announcement error: $error');
       }
+      if (readOnly) {
+        isAnnouncementCache = true;
+        announcementError = 'Offline: showing saved announcements.';
+        return;
+      }
       // Retrieve latest remote data
       await _refreshAnnouncements();
     } catch (error) {
@@ -1272,6 +1420,11 @@ class MaintenanceProvider extends ChangeNotifier {
     if (isSavingAnnouncement || isLoadingAnnouncements) {
       return false;
     }
+    if (readOnly || isAnnouncementCache) {
+      announcementError = 'Connect to the Internet and refresh before saving.';
+      notifyListeners();
+      return false;
+    }
     isSavingAnnouncement = true;
     announcementError = null;
     notifyListeners();
@@ -1287,6 +1440,10 @@ class MaintenanceProvider extends ChangeNotifier {
         debugPrint('Announcement refresh error: $error');
       }
       return true;
+    } on AdminAccessException catch (error) {
+      if (error.offline) isAnnouncementCache = true;
+      announcementError = error.message;
+      return false;
     } catch (error) {
       announcementError = 'Could not save announcement. Please refresh and try again.';
       debugPrint('Announcement save error: $error');

@@ -97,7 +97,7 @@ class _FacilityManagementPageState extends State<FacilityManagementPage> {
               minHeight: 2,
               color: XiuTaColors.primaryStrong,
             ),
-          if (provider.isOffline || provider.errorMessage != null)
+          if (provider.isOffline || provider.facilityBannerMessage != null)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Row(
@@ -110,7 +110,7 @@ class _FacilityManagementPageState extends State<FacilityManagementPage> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      provider.errorMessage ?? 'Offline mode: showing cached data.',
+                      provider.facilityBannerMessage ?? 'Offline mode: showing cached data.',
                       style: const TextStyle(fontSize: 12),
                     ),
                   ),

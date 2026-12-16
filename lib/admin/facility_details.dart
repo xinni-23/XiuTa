@@ -120,14 +120,14 @@ class FacilityDetailsPage extends StatelessWidget {
                         ),
                         const Divider(color: XiuTaColors.border, height: 1),
                         if (provider.isLoading || provider.isSaving) const LinearProgressIndicator(minHeight: 2, color: XiuTaColors.primaryStrong),
-                        if (provider.isOffline || provider.errorMessage != null)
+                        if (provider.isOffline || provider.facilityBannerMessage != null)
                           Padding(
                               padding: const EdgeInsets.symmetric(horizontal: 16),
                               child: Row(
                                   children: [
                                     Expanded(
                                         child: Text(
-                                            provider.isOffline ? 'Offline: showing cached data.' : provider.errorMessage!,
+                                            provider.isOffline ? 'Offline: showing cached data.' : provider.facilityBannerMessage!,
                                             style: const TextStyle(fontSize: 12)
                                         )
                                     ),

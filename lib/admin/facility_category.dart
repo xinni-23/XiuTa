@@ -341,7 +341,8 @@ class _FacilityCategoryFormState extends State<FacilityCategoryForm> {
   Widget build(BuildContext context) {
     return Consumer<MaintenanceProvider>(
       builder: (context, provider, child) {
-        final busy = _submitting || provider.isSaving || provider.isLoading;
+        final busy = _submitting || provider.isSaving ||
+            provider.isLoading || provider.isOffline;
         return Scaffold(
           backgroundColor: XiuTaColors.background,
           appBar: AppBar(
@@ -402,7 +403,7 @@ class _FacilityCategoryFormState extends State<FacilityCategoryForm> {
                                     minimumSize: const Size.fromHeight(50),
                                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))
                                 ),
-                                onPressed: busy || provider.isOffline ? null : _save,
+                                onPressed: busy ? null : _save,
                                 child: _submitting ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
                                     : Text(_isEdit ? 'Save Changes' : 'Add Category'),
                               ),

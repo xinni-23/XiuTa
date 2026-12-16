@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:mad_assignment_xiuta/accounts/account_service.dart';
 import 'package:mad_assignment_xiuta/database_service.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_model.dart';
 
@@ -184,6 +185,7 @@ class AdminReportRepository {
       throw ArgumentError('Remarks must not exceed 500 characters.');
     }
 
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
     final updated = await supabase
         .from('facility_reports')
         .update({
@@ -246,9 +248,9 @@ class AdminReportData {
   });
 
   AdminReportData withUpdatedReport(
-    ReportModel updated,
-    List<ReportHistoryModel>? updatedHistory,
-  ) {
+      ReportModel updated,
+      List<ReportHistoryModel>? updatedHistory,
+      ) {
     return AdminReportData(
       reports: [
         for (final report in reports)
@@ -257,9 +259,9 @@ class AdminReportData {
       history: updatedHistory == null
           ? history
           : [
-              ...history.where((entry) => entry.reportId != updated.id),
-              ...updatedHistory,
-            ],
+        ...history.where((entry) => entry.reportId != updated.id),
+        ...updatedHistory,
+      ],
       photos: photos,
       profiles: profiles,
       locations: locations,
@@ -299,7 +301,11 @@ class AdminReportProvider extends ChangeNotifier {
   String? cacheWarning;
   bool _disposed = false;
 
-  AdminReportProvider(this.repository);
+  final bool readOnly;
+
+  AdminReportProvider(this.repository, {this.readOnly = false}) {
+    isOffline = readOnly;
+  }
 
   List<ReportModel> get reports => List.unmodifiable(_data.reports);
   int get totalReports => _data.reports.length;
@@ -401,7 +407,11 @@ class AdminReportProvider extends ChangeNotifier {
         cacheWarning = 'Saved reports could not be loaded.';
       }
 
-      await _refreshRemote();
+      if (readOnly) {
+        errorMessage = 'Offline: showing saved reports.';
+      } else {
+        await _refreshRemote();
+      }
     } finally {
       isLoading = false;
       notifyListeners();
@@ -443,7 +453,7 @@ class AdminReportProvider extends ChangeNotifier {
     final text = remark.trim();
     errorMessage = null;
 
-    if (isOffline) {
+    if (isOffline || readOnly) {
       errorMessage = 'Refresh reports before updating a status.';
     } else if (report == null ||
         (expectedStatus != null && report.status != expectedStatus) ||
@@ -472,6 +482,10 @@ class AdminReportProvider extends ChangeNotifier {
           nextStatus: nextStatus,
           remark: text,
         );
+      } on AdminAccessException catch (e) {
+        if (e.offline) isOffline = true;
+        errorMessage = e.message;
+        return false;
       } catch (e) {
         debugPrint('Report status update error: $e');
         await _refreshRemote();

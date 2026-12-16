@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:mad_assignment_xiuta/accounts/account_service.dart';
 import 'package:mad_assignment_xiuta/database_service.dart';
 import 'package:mad_assignment_xiuta/admin/maintenance_model.dart';
 
@@ -112,7 +113,7 @@ class MaintenanceRepository {
       String table,
       Map<String, dynamic> data,
       ) async {
-    _checkUser();
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
 
     await supabase
         .from(table)
@@ -128,7 +129,7 @@ class MaintenanceRepository {
       String id,
       Map<String, dynamic> data,
       ) async {
-    _checkUser();
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
 
     await supabase
         .from(table)
@@ -321,12 +322,12 @@ class MaintenanceRepository {
   }
 
   Future<void> _saveRoom(
-    String locationId,
-    String name,
-    String code,
-    Future<void> Function() save, {
-    String? excludingId,
-  }) async {
+      String locationId,
+      String name,
+      String code,
+      Future<void> Function() save, {
+        String? excludingId,
+      }) async {
     _checkUser();
     final rooms = supabase.from('facility_rooms');
 
@@ -415,7 +416,7 @@ class MaintenanceRepository {
     _validateRequired([name]);
     await _saveCategory(
       name,
-      () => _insertRemote('facility_categories', {
+          () => _insertRemote('facility_categories', {
         'name': name.trim(),
         'description': _optionalText(description),
         'is_active': true,
@@ -434,7 +435,7 @@ class MaintenanceRepository {
     _validateRequired([name]);
     await _saveCategory(
       name,
-      () => _updateRemote('facility_categories', id, {
+          () => _updateRemote('facility_categories', id, {
         'name': name.trim(),
         if (isActive != null) 'is_active': isActive,
         'description': _optionalText(description),
@@ -444,10 +445,10 @@ class MaintenanceRepository {
   }
 
   Future<void> _saveCategory(
-    String name,
-    Future<void> Function() save, {
-    String? excludingId,
-  }) async {
+      String name,
+      Future<void> Function() save, {
+        String? excludingId,
+      }) async {
     _checkUser();
     var query = supabase.from('facility_categories').select('id')
         .eq('name', name.trim());
@@ -517,7 +518,7 @@ class MaintenanceRepository {
   }
 
   Future<void> saveRoomCategories(String roomId, List<String> categoryIds) async {
-    _checkUser();
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
     _validateRequired([roomId, ...categoryIds]);
     final existing = (await getRemoteRoomCategories())
         .where((x) => x.roomId == roomId)
@@ -533,7 +534,7 @@ class MaintenanceRepository {
       ).timeout(const Duration(seconds: 10));
     }
     if (removed.isNotEmpty) {
-      _checkUser();
+      await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
       await supabase.from('facility_room_categories').delete()
           .eq('room_id', roomId).inFilter('category_id', removed.toList())
           .timeout(const Duration(seconds: 10));
@@ -675,7 +676,7 @@ class MaintenanceRepository {
 
   // Delete announcement
   Future<void> deleteAnnouncement(String id) async {
-    _checkUser();
+    await AccountService(supabase).requireOnlineAdmin(ownerId: local.ownerId);
     _validateRequired([id]);
     await supabase
         .from('announcements')
@@ -782,7 +783,12 @@ class MaintenanceRepository {
 class MaintenanceProvider extends ChangeNotifier {
   final MaintenanceRepository repository;
 
-  MaintenanceProvider(this.repository);
+  final bool readOnly;
+
+  MaintenanceProvider(this.repository, {this.readOnly = false}) {
+    isOffline = readOnly;
+    isAnnouncementCache = readOnly;
+  }
 
   List<FacilityLocationModel> locations = [];
   List<FacilityRoomModel> rooms = [];
@@ -905,6 +911,13 @@ class MaintenanceProvider extends ChangeNotifier {
         debugPrint('Local database error: $e');
       }
 
+      // A cached administrator session is read-only until account refresh.
+      if (readOnly) {
+        isOffline = true;
+        errorMessage = 'Offline: showing saved facilities.';
+        return;
+      }
+
       // Retrieve latest Supabase data
       try {
         final remoteLocations = await repository.getRemoteLocations();
@@ -953,6 +966,12 @@ class MaintenanceProvider extends ChangeNotifier {
       return false;
     }
 
+    if (isOffline || readOnly) {
+      errorMessage = 'Connect to the Internet and refresh before saving.';
+      notifyListeners();
+      return false;
+    }
+
     isSaving = true;
     errorMessage = null;
     notifyListeners();
@@ -965,6 +984,10 @@ class MaintenanceProvider extends ChangeNotifier {
         await _refreshFacilities();
       }
       return true;
+    } on AdminAccessException catch (e) {
+      if (e.offline) isOffline = true;
+      errorMessage = e.message;
+      return false;
     } on PostgrestException catch (e) {
       if (e.code == '23505') {
         errorMessage = 'This name or code already exists.';
@@ -1237,6 +1260,11 @@ class MaintenanceProvider extends ChangeNotifier {
       } catch (error) {
         debugPrint('Local announcement error: $error');
       }
+      if (readOnly) {
+        isAnnouncementCache = true;
+        announcementError = 'Offline: showing saved announcements.';
+        return;
+      }
       // Retrieve latest remote data
       await _refreshAnnouncements();
     } catch (error) {
@@ -1272,6 +1300,11 @@ class MaintenanceProvider extends ChangeNotifier {
     if (isSavingAnnouncement || isLoadingAnnouncements) {
       return false;
     }
+    if (readOnly || isAnnouncementCache) {
+      announcementError = 'Connect to the Internet and refresh before saving.';
+      notifyListeners();
+      return false;
+    }
     isSavingAnnouncement = true;
     announcementError = null;
     notifyListeners();
@@ -1287,6 +1320,10 @@ class MaintenanceProvider extends ChangeNotifier {
         debugPrint('Announcement refresh error: $error');
       }
       return true;
+    } on AdminAccessException catch (error) {
+      if (error.offline) isAnnouncementCache = true;
+      announcementError = error.message;
+      return false;
     } catch (error) {
       announcementError = 'Could not save announcement. Please refresh and try again.';
       debugPrint('Announcement save error: $error');
@@ -1437,4 +1474,3 @@ class MaintenanceProvider extends ChangeNotifier {
   }
 
 }
-

@@ -173,6 +173,7 @@ class _AnnouncementsPageState extends State<AnnouncementsPage> {
       _selectedFilter,
     );
     final busy = provider.isLoadingAnnouncements || provider.isSavingAnnouncement;
+    final canWrite = !busy && !provider.isAnnouncementCache && !provider.readOnly;
     return Scaffold(
       backgroundColor: XiuTaColors.background,
       body: SafeArea(
@@ -251,7 +252,7 @@ class _AnnouncementsPageState extends State<AnnouncementsPage> {
                       for (final announcement in items)
                         _buildAnnouncementCard(
                           announcement,
-                          busy,
+                          !canWrite,
                         ),
                   ],
                 ),
@@ -265,7 +266,7 @@ class _AnnouncementsPageState extends State<AnnouncementsPage> {
               child: SizedBox(
                 width: double.infinity,
                 child: FilledButton.icon(
-                  onPressed: busy
+                  onPressed: !canWrite
                       ? null
                       : () => _openAnnouncementEditor(),
                   icon: const Icon(

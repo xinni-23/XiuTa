@@ -44,6 +44,18 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   bool _syncingReports = false;
   bool _editingQueuedReport = false;
+  bool _reportRefreshFailed = false;
+  bool _hasSavedReports = false;
+
+  String? _reportCacheMessage(BuildContext context) {
+    if (!_reportRefreshFailed) return null;
+    if (!_hasSavedReports) {
+      return 'No saved submitted reports. Connect to the Internet to refresh.';
+    }
+    // The shared banner already reports offline mode.
+    if (OfflineStatus.of(context)) return null;
+    return 'Unable to refresh. Showing saved reports.';
+  }
 
   @override
   void initState() {
@@ -61,14 +73,15 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
     _drafts = _loadDrafts();
     WidgetsBinding.instance.addObserver(this);
     _connectivitySubscription = _connectivity.onConnectivityChanged.listen((results) {
-          if (results.any(
-                (result) => result != ConnectivityResult.none,
-          )) {
-            unawaited(_syncPendingReports());
-            // Refresh notifications when Internet reconnects
-            unawaited(_notificationProvider.loadNotifications());
-          }
-        });
+      if (!mounted) return;
+      if (results.any((r) => r != ConnectivityResult.none)) {
+        unawaited(_syncPendingReports());
+        // Refresh notifications when Internet reconnects.
+        unawaited(_notificationProvider.loadNotifications());
+      } else {
+        setState(() => _reportRefreshFailed = true);
+      }
+    }, onError: (Object _) {});
     unawaited(_syncPendingReports());
   }
 
@@ -90,6 +103,8 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
         ownerId: widget.profile.id,
       );
       _notificationProvider.dispose();
+      _reportRefreshFailed = false;
+      _hasSavedReports = false;
       _notificationProvider = MaintenanceProvider(
         MaintenanceRepository(widget.profile.id),
       );
@@ -114,6 +129,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
     final store = _databaseService;
     final version = ++_reportLoadVersion;
     List<Map<String, dynamic>> reports = [];
+    bool hasCache = false;
 
     // Read submitted reports from SQLite first
     try {
@@ -121,6 +137,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       await store.readCachedJson('submitted_reports');
 
       if (cached is List) {
+        hasCache = true;
         reports = cached
             .whereType<Map>()
             .map((row) => Map<String, dynamic>.from(row))
@@ -130,13 +147,21 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       debugPrint('LOCAL REPORT LOAD FAILED: $error');
     }
 
+    if (mounted &&
+        version == _reportLoadVersion &&
+        _databaseService.ownerId == store.ownerId) {
+      setState(() => _hasSavedReports = hasCache);
+    }
+
     // Combine submitted reports and queued reports
     final merged = await _mergePendingReports(
       reports,
       store,
     );
     // Refresh Supabase data in the background
-    unawaited(_refreshRemoteReports(store, version));
+    if (mounted && version == _reportLoadVersion) {
+      unawaited(_refreshRemoteReports(store, version));
+    }
     return merged;
   }
 
@@ -151,6 +176,10 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       if (connectivity.every(
             (result) => result == ConnectivityResult.none,
       )) {
+        if (mounted && version == _reportLoadVersion &&
+            _databaseService.ownerId == store.ownerId) {
+          setState(() => _reportRefreshFailed = true);
+        }
         return;
       }
 
@@ -205,6 +234,8 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       // Display latest report statuses
       setState(() {
         _reports = Future.value(merged);
+        _hasSavedReports = true;
+        _reportRefreshFailed = false;
       });
 
       debugPrint(
@@ -212,6 +243,10 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
       );
     } catch (error) {
       debugPrint('REMOTE REPORT LOAD FAILED: $error');
+      if (mounted && version == _reportLoadVersion &&
+          _databaseService.ownerId == store.ownerId) {
+        setState(() => _reportRefreshFailed = true);
+      }
     }
   }
 
@@ -334,7 +369,9 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
         if (wasSubmitted) _reports = _loadReports();
       });
       if (result == DraftEditorResult.submittedOffline) {
-        await _syncPendingReports();
+        if (!OfflineStatus.of(context, listen: false)) {
+          await _syncPendingReports();
+        }
         if (!mounted) return;
         final pending = await _loadQueuedReports(_databaseService);
         if (!mounted) return;
@@ -452,6 +489,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
     future: _reports,
     builder: (context, snapshot) {
       final reports = snapshot.data ?? const <Map<String, dynamic>>[];
+      final cacheMessage = _reportCacheMessage(context);
       final total = reports.length;
       final inProgress = reports
           .where((r) => r['status'] == 'in_progress')
@@ -488,6 +526,10 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
             style: TextStyle(color: XiuTaColors.secondaryInk, fontSize: 14),
           ),
           const SizedBox(height: 18),
+          if (cacheMessage != null) ...[
+            OfflineNotice(cacheMessage),
+            const SizedBox(height: 10),
+          ],
           const _WelcomeCard(),
           const SizedBox(height: 22),
           Row(
@@ -564,6 +606,7 @@ class _StudentShellState extends State<StudentShell> with WidgetsBindingObserver
 
   Widget _history() => _ReportsPage(
     reports: _reports,
+    cacheMessage: _reportCacheMessage(context),
     onRetry: _reloadReports,
     onOpen: _showReportDetails,
   );
@@ -895,21 +938,84 @@ class _ReportDetailsPage extends StatefulWidget {
   State<_ReportDetailsPage> createState() => _ReportDetailsPageState();
 }
 
-class _ReportDetailsPageState extends State<_ReportDetailsPage> {
-  late final Future<List<Map<String, dynamic>>> _history = _loadHistory();
-  late final Future<List<String?>> _photoUrls = _loadPhotos();
+class _SavedReportHistory {
+  const _SavedReportHistory(this.events, {
+    required this.available, required this.cached,
+  });
 
-  Future<List<Map<String, dynamic>>> _loadHistory() async {
-    final rows = await widget.service.supabase
-        .from('report_status_history')
-        .select('old_status,new_status,remark,created_at')
-        .eq('report_id', widget.report['id'] as String)
-        .order('created_at');
-    return reportProgressUpdates(rows, (row) => row['new_status'] as String?);
+  final List<Map<String, dynamic>> events;
+  final bool available;
+  final bool cached;
+}
+
+class _ReportDetailsPageState extends State<_ReportDetailsPage> {
+  late Future<_SavedReportHistory> _history = _loadHistory();
+  late Future<List<String?>> _photoUrls = _loadPhotos();
+  bool? _lastOffline;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final offline = OfflineStatus.of(context);
+    if (_lastOffline == true && !offline) {
+      _history = _loadHistory();
+      _photoUrls = _loadPhotos();
+    }
+    _lastOffline = offline;
   }
 
+  Future<_SavedReportHistory> _loadHistory() async {
+    final offline = OfflineStatus.of(context, listen: false);
+    final ownerId = widget.service.auth.currentUser?.id;
+    final reportId = widget.report['id'] as String;
+    if (ownerId == null) {
+      return const _SavedReportHistory([], available: false, cached: true);
+    }
+    final store = DatabaseService(ownerId: ownerId);
+    final key = 'report_progress_$reportId';
+    List<Map<String, dynamic>>? saved;
+    try {
+      final cached = await store.readCachedJson(key);
+      if (cached is List) {
+        saved = cached.whereType<Map>()
+            .map((row) => Map<String, dynamic>.from(row)).toList();
+      }
+    } catch (_) {
+      // The report itself may still be available from the report list.
+    }
+
+    if (!offline && mounted) {
+      try {
+        final rows = await widget.service.supabase
+            .from('report_status_history')
+            .select('old_status,new_status,remark,created_at')
+            .eq('report_id', reportId)
+            .order('created_at')
+            .timeout(const Duration(seconds: 10));
+        final events = reportProgressUpdates(
+          rows, (row) => row['new_status'] as String?,
+        );
+        if (widget.service.auth.currentUser?.id != ownerId) {
+          return const _SavedReportHistory([], available: false, cached: true);
+        }
+        try {
+          await store.cacheJson(key, events);
+        } catch (_) {}
+        return _SavedReportHistory(events, available: true, cached: false);
+      } catch (error) {
+        debugPrint('Report progress refresh failed: $error');
+      }
+    }
+    if (widget.service.auth.currentUser?.id != ownerId) {
+      return const _SavedReportHistory([], available: false, cached: true);
+    }
+    return _SavedReportHistory(
+      saved ?? [], available: saved != null, cached: true,
+    );
+  }
 
   Future<List<String?>> _loadPhotos() async {
+    if (OfflineStatus.of(context, listen: false)) return [];
     final paths = <String>{};
 
     // Retrieve original single photo
@@ -954,57 +1060,61 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
   }
 
 
-  Widget _photoGallery() => FutureBuilder<List<String?>>(
-    future: _photoUrls,
-    builder: (context, snapshot) {
-      if (snapshot.connectionState == ConnectionState.waiting) {
-        return const Center(child: CircularProgressIndicator());
-      }
-      final urls = snapshot.data ?? [];
-      if (urls.isEmpty) return const Text('No photos attached');
-      return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-                'Attached photos (${urls.length})',
-                style: const TextStyle(fontWeight: FontWeight.w800)
-            ),
-            const SizedBox(height: 8),
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 150, crossAxisSpacing: 8, mainAxisSpacing: 8),
-              itemCount: urls.length,
-              itemBuilder: (context, index) {
-                final url = urls[index];
-                return ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: InkWell(
-                      onTap: url == null ? null : () => Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                              builder: (_) => _StudentPhotoViewer(urls: urls, initialIndex: index)
-                          )
-                      ),
-                      child: url == null ? const Icon(Icons.broken_image_outlined) : Image.network(
-                          url,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined)
-                      ),
-                    )
-                );
-              },
-            ),
-            const SizedBox(height: 5),
-            const Text('Tap a photo to enlarge'),
-          ]
+  Widget _photoGallery() =>
+      OfflineStatus.of(context)
+          ? const Text('Photos require an Internet connection.')
+          : FutureBuilder<List<String?>>(
+        future: _photoUrls,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final urls = snapshot.data ?? [];
+          if (urls.isEmpty) return const Text('No photos attached');
+          return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                    'Attached photos (${urls.length})',
+                    style: const TextStyle(fontWeight: FontWeight.w800)
+                ),
+                const SizedBox(height: 8),
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 150, crossAxisSpacing: 8, mainAxisSpacing: 8),
+                  itemCount: urls.length,
+                  itemBuilder: (context, index) {
+                    final url = urls[index];
+                    return ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: InkWell(
+                          onTap: url == null ? null : () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => _StudentPhotoViewer(urls: urls, initialIndex: index)
+                              )
+                          ),
+                          child: url == null ? const Icon(Icons.broken_image_outlined) : Image.network(
+                              url,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined)
+                          ),
+                        )
+                    );
+                  },
+                ),
+                const SizedBox(height: 5),
+                const Text('Tap a photo to enlarge'),
+              ]
+          );
+        },
       );
-    },
-  );
 
   @override
   Widget build(BuildContext context) {
     final report = widget.report;
+    final offline = OfflineStatus.of(context);
     final location =
         (report['facility_locations'] as Map?)?['name'] as String? ?? '';
     final room = (report['facility_rooms'] as Map?)?['name'] as String? ?? '';
@@ -1158,11 +1268,21 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                FutureBuilder<List<Map<String, dynamic>>>(
+                FutureBuilder<_SavedReportHistory>(
                   future: _history,
                   builder: (context, snapshot) {
-                    final events =
-                        snapshot.data ?? const <Map<String, dynamic>>[];
+                    final history = snapshot.data;
+                    if (history == null &&
+                        snapshot.connectionState == ConnectionState.waiting) {
+                      return const LinearProgressIndicator();
+                    }
+                    if (history == null || !history.available) {
+                      return Text(
+                        'Full progress is unavailable. Last saved status: '
+                            '${_statusLabel(report['status'] as String? ?? '')}.',
+                      );
+                    }
+                    final events = history.events;
                     final steps = <Map<String, dynamic>>[
                       {
                         'new_status': 'pending',
@@ -1173,7 +1293,12 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
                       ...events,
                     ];
                     return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (history.cached && !offline) ...[
+                          const OfflineNotice('Showing saved report progress.'),
+                          const SizedBox(height: 8),
+                        ],
                         for (var index = 0; index < steps.length; index++)
                           _progressLine(
                             context,
@@ -1189,10 +1314,15 @@ class _ReportDetailsPageState extends State<_ReportDetailsPage> {
           ),
           if (report['status'] == 'completed') ...[
             const SizedBox(height: 12),
+            if (offline) ...[
+              const OfflineNotice('An Internet connection is needed to submit feedback.'),
+              const SizedBox(height: 8),
+            ],
             ReportFeedback(
               key: ValueKey(report['id']),
               client: widget.service.supabase,
               reportId: report['id'] as String,
+              readOnly: offline,
             ),
           ],
         ],
@@ -1645,8 +1775,10 @@ class _ReportsPage extends StatefulWidget {
     required this.reports,
     required this.onRetry,
     required this.onOpen,
+    this.cacheMessage,
   });
   final Future<List<Map<String, dynamic>>> reports;
+  final String? cacheMessage;
   final VoidCallback onRetry;
   final ValueChanged<Map<String, dynamic>> onOpen;
 
@@ -1725,6 +1857,10 @@ class _ReportsPageState extends State<_ReportsPage> {
                     ),
                   ),
                   const SizedBox(height: 12),
+                  if (widget.cacheMessage != null) ...[
+                    OfflineNotice(widget.cacheMessage!),
+                    const SizedBox(height: 10),
+                  ],
                   Wrap(
                     spacing: 7,
                     children: [

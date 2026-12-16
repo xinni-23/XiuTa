@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:image_picker/image_picker.dart';
 import 'dart:math';
@@ -101,6 +102,12 @@ class _DraftEditorState extends State<DraftEditor> {
   MaintenanceRepository(widget.store.ownerId);
 
   bool _refreshingOptions = false;
+  bool _usingSavedOptions = false;
+  bool? _lastOffline;
+
+  bool get _hasOptions =>
+      _locations.isNotEmpty && _rooms.isNotEmpty &&
+          _categories.isNotEmpty && _roomCategories.isNotEmpty;
 
   @override
   void initState() {
@@ -109,52 +116,68 @@ class _DraftEditorState extends State<DraftEditor> {
     _loadDraftPhotos();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final offline = OfflineStatus.of(context);
+    final reconnected = _lastOffline == true && !offline;
+    _lastOffline = offline;
+    if (reconnected && !_saving) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_saving) unawaited(_loadOptions());
+      });
+    }
+  }
+
   Future<void> _loadOptions() async {
     if (_refreshingOptions) return;
     setState(() {
       _refreshingOptions = true;
-      _loadingOptions = true;
+      // Never hide or clear already available choices during a refresh.
+      _loadingOptions = !_hasOptions;
       _optionsError = null;
     });
-    bool hasLocalData = false;
+    bool hasLocalData = _hasOptions;
 
     try {
       // Read local SQLite data first
-      try {
-        final locations = await _repository.getLocalLocations();
-        final rooms = await _repository.getLocalRooms();
-        final categories = await _repository.getLocalCategories();
-        final assignments = await _repository.getLocalRoomCategories();
+      if (!hasLocalData) {
+        try {
+          final locations = await _repository.getLocalLocations();
+          final rooms = await _repository.getLocalRooms();
+          final categories = await _repository.getLocalCategories();
+          final assignments = await _repository.getLocalRoomCategories();
 
-        if (!mounted) return;
-        if (locations.isNotEmpty &&
-            rooms.isNotEmpty &&
-            categories.isNotEmpty &&
-            assignments.isNotEmpty) {
-          setState(() {
-            _locations = locations
-                .where((item) => item.isActive)
-                .map((item) => item.toMap())
-                .toList();
-            _rooms = rooms
-                .where((item) => item.isActive)
-                .map((item) => item.toMap())
-                .toList();
-            _categories = categories
-                .where((item) => item.isActive)
-                .map((item) => item.toMap())
-                .toList();
-            _roomCategories = assignments
-                .map((item) => item.toMap())
-                .toList();
-            _loadingOptions = false;
-          });
-          hasLocalData = true;
+          if (!mounted) return;
+          if (locations.isNotEmpty &&
+              rooms.isNotEmpty &&
+              categories.isNotEmpty &&
+              assignments.isNotEmpty) {
+            setState(() {
+              _locations = locations
+                  .where((item) => item.isActive)
+                  .map((item) => item.toMap())
+                  .toList();
+              _rooms = rooms
+                  .where((item) => item.isActive)
+                  .map((item) => item.toMap())
+                  .toList();
+              _categories = categories
+                  .where((item) => item.isActive)
+                  .map((item) => item.toMap())
+                  .toList();
+              _roomCategories = assignments
+                  .map((item) => item.toMap())
+                  .toList();
+              _loadingOptions = false;
+              _usingSavedOptions = true;
+            });
+            hasLocalData = _hasOptions;
+          }
+        } catch (e) {
+          debugPrint('Local facility error: $e');
         }
-      } catch (e) {
-        debugPrint('Local facility error: $e');
       }
-
       // Support previous JSON cache
       if (!hasLocalData && mounted) {
         hasLocalData = await _loadCachedOptions();
@@ -162,7 +185,8 @@ class _DraftEditorState extends State<DraftEditor> {
       if (!mounted) return;
 
       // Retrieve latest Supabase data
-      if (widget.service != null) {
+      if (widget.service != null &&
+          !OfflineStatus.of(context, listen: false)) {
         try {
           final locations = await _repository.getRemoteLocations();
           final rooms = await _repository.getRemoteRooms();
@@ -189,8 +213,9 @@ class _DraftEditorState extends State<DraftEditor> {
                 .toList();
             _loadingOptions = false;
             _optionsError = null;
+            _usingSavedOptions = false;
           });
-          hasLocalData = true;
+          hasLocalData = _hasOptions;
 
           // Update all four SQLite tables
           try {
@@ -205,13 +230,17 @@ class _DraftEditorState extends State<DraftEditor> {
           }
         } catch (e) {
           debugPrint('Remote facility error: $e');
+          // A failed network refresh must not discard the available choices.
+          if (mounted) setState(() => _usingSavedOptions = _hasOptions);
         }
+      } else if (mounted && _hasOptions) {
+        setState(() => _usingSavedOptions = true);
       }
       // No remote or local data available
       if (!hasLocalData && mounted) {
         setState(() {
           _optionsError =
-          'Could not load venues, classes, and categories.';
+          'No available venue, class or category data. Connect and refresh.';
         });
       }
     } finally {
@@ -254,8 +283,9 @@ class _DraftEditorState extends State<DraftEditor> {
             .toList();
         _loadingOptions = false;
         _optionsError = null;
+        _usingSavedOptions = true;
       });
-      return true;
+      return _hasOptions;
     } catch (_) {
       return false;
     }
@@ -392,7 +422,7 @@ class _DraftEditorState extends State<DraftEditor> {
   }
 
   Future<void> _submit() async {
-    if (!_validate()) return;
+    if (_busy || _loadingOptions || !_validate()) return;
     final service = widget.service;
     final locationId = _selectedLocationId;
     final roomId = _selectedRoomId;
@@ -408,6 +438,16 @@ class _DraftEditorState extends State<DraftEditor> {
       );
       return;
     }
+    if (service.auth.currentUser?.id != widget.store.ownerId ||
+        service.auth.currentSession == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please sign in again.')),
+      );
+      return;
+    }
+
+    // Always queue the report and photos in one SQLite transaction first.
+    // The connection may change at any point, including while submitting.
     setState(() => _saving = true);
     final report = OfflineReport(
       requestId: _newRequestId(),
@@ -513,6 +553,9 @@ class _DraftEditorState extends State<DraftEditor> {
 
   @override
   Widget build(BuildContext context) {
+    final offline = OfflineStatus.of(context);
+    final submitOffline = offline ||
+        (_usingSavedOptions && !_refreshingOptions);
     return PopScope(
       canPop: !_dirty && !_saving && !_picking && !_loadingPhotos,
       onPopInvokedWithResult: (didPop, _) {
@@ -556,6 +599,15 @@ class _DraftEditorState extends State<DraftEditor> {
                 ),
               ),
               const SizedBox(height: 12),
+              if (offline || (_usingSavedOptions && !_refreshingOptions)) ...[
+                OfflineNotice(
+                  _hasOptions
+                      ? 'Use saved venue, class and category options. Your report '
+                      'will be saved on this device and synced when online.'
+                      : 'Facility options must be loaded online at least once.',
+                ),
+                const SizedBox(height: 10),
+              ],
               if (_loadingOptions)
                 const Padding(
                   padding: EdgeInsets.all(18),
@@ -678,7 +730,7 @@ class _DraftEditorState extends State<DraftEditor> {
                           ? null
                           : _submit,
                       icon: const Icon(Icons.send_outlined, size: 16),
-                      label: const Text('Submit Report'),
+                      label: Text(submitOffline ? 'Submit Offline' : 'Submit Report'),
                       style: FilledButton.styleFrom(
                         backgroundColor: XiuTaColors.primary,
                         disabledBackgroundColor: XiuTaColors.primary.withValues(

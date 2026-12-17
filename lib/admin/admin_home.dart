@@ -728,9 +728,6 @@ class _Overview extends StatelessWidget {
   }
 }
 
-// ==========================================
-// DONUT CHART PAINTER
-// ==========================================
 class _DonutPainter extends CustomPainter {
   final List<int> counts;
   _DonutPainter(this.counts);
